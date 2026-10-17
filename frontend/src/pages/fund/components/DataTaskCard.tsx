@@ -1,0 +1,54 @@
+import { Button, Card, Progress, Space, Tag, Tooltip } from 'antd'
+import type { RunningTask } from '../types'
+
+interface Props {
+  title: string
+  module: string
+  task: RunningTask | null
+  onStart: (module: string) => void
+  onTerminate: (module: string, taskId: number) => void
+}
+
+export default function DataTaskCard({ title, module, task, onStart, onTerminate }: Props) {
+  const running = task && task.status === 'running'
+  const percent =
+    task && task.target_count > 0
+      ? Math.round((task.current_count / task.target_count) * 100)
+      : 0
+
+  return (
+    <Card size="small" title={title} className="h-full">
+      <Space direction="vertical" className="w-full" style={{ width: '100%' }}>
+        {task ? (
+          <>
+            <Progress percent={percent} status={running ? 'active' : 'normal'} />
+            <Space size="small" wrap>
+              <Tag color={running ? 'processing' : 'default'}>{task.status}</Tag>
+              <span>
+                {task.current_count}/{task.target_count}
+              </span>
+              <Tag color="green">成功 {task.success_count}</Tag>
+              <Tag color="red">失败 {task.fail_count}</Tag>
+              <Tag>跳过 {task.skip_count ?? 0}</Tag>
+              {task.last_error && <span role="alert">{task.last_error}</span>}
+            </Space>
+          </>
+        ) : (
+          <span className="text-gray-400">尚无采集任务</span>
+        )}
+        <Space>
+          <Tooltip title="按上方「拉取范围」拉取该项数据">
+            <Button type="primary" size="small" onClick={() => onStart(module)} disabled={!!running}>
+              拉取
+            </Button>
+          </Tooltip>
+          {running && (
+            <Button danger size="small" onClick={() => onTerminate(module, task!.id)}>
+              终止
+            </Button>
+          )}
+        </Space>
+      </Space>
+    </Card>
+  )
+}
