@@ -205,7 +205,7 @@ export function useFundData() {
       if (resp?.status === 409) {
         message.warning(resp.data?.detail || '已有运行中的任务，请等待完成')
       } else {
-        message.error('发起任务失败')
+        message.error(errorDetail(err, '发起任务失败'))
       }
     }
   }, [])
@@ -233,13 +233,13 @@ export function useFundData() {
       const { data } = await request.post('/fund/sync')
       await waitForTask('fund', data.task_id)
       message.success('基金名单已同步')
-      await fetchFunds()
+      await Promise.all([fetchFunds(), loadFundTypes()])
     } catch (error) {
       message.error(errorDetail(error, '同步失败'))
     } finally {
       setLoading(false)
     }
-  }, [fetchFunds])
+  }, [fetchFunds, loadFundTypes])
 
   // ---- 预设选中态 ----
   // 当前选中的预设行；未选中为 null

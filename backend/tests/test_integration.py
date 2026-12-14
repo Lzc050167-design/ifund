@@ -5,6 +5,8 @@ import datetime
 import io
 import json
 import unittest
+
+import numpy as np
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -65,3 +67,35 @@ class IntegrationTests(unittest.TestCase):
             with patch('app.preset_access.current_user_id', return_value=1):
                 self.assertEqual(command().status_code, 400)
         self.assertIsNone(db.select_one('funds', {'code': 'eq.999999'}))
+
+    def test_latest_saved_target_breaks_timestamp_ties_by_id(self):
+        uid = db.select_one('users', {'username': 'eq.local-test'})['id']
+        row = {'user_id': uid, 'result_json': '{"holdings":[]}', 'created_at': '2026-01-01 10:00:00'}
+        db.insert('perpetual_portfolio', row)
+        newer = db.insert('perpetual_portfolio', row)
+        self.assertEqual(self.client.get('/api/perpetual/latest', headers=self.headers).json['id'], newer['id'])
+
+    def test_completed_industry_outcome_remains_visible(self):
+        task = db.insert('fetch_tasks', {'task_type': 'fetch_sw_industry', 'status': 'partial',
+                                         'last_error': 'incomplete'})
+        result = self.client.get('/api/stock_industry/task/latest?type=sw', headers=self.headers)
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual(result.json['id'], task['id'])
+        self.assertEqual(result.json['last_error'], 'incomplete')
+
+    def test_replay_honors_selected_cutoff_before_later_missing_prices(self):
+        from app.perpetual.algo import replay
+        series = {'A': [('2024-01-01', 1), ('2024-01-02', 1.1), ('2024-07-01', 1.2)],
+                  'B': [('2024-01-01', 1), ('2024-01-02', 1), ('2024-07-01', 1), ('2024-07-02', 1)]}
+        with (patch.object(replay.loader, 'load_universe', return_value=[{'code': c} for c in series]),
+              patch.object(replay.loader, 'load_nav_series', side_effect=lambda c, *a, **kw: series[c]),
+              patch.object(replay.loader, 'current_tenure_days', return_value=5000),
+              patch.object(replay.loader, 'load_quarter_holdings', return_value={}),
+              patch.object(replay, '_select_at', return_value={'holdings': [{'code':'A','name':'Sample'}]}),
+              patch.object(replay, '_weights_at', return_value=np.array([1.0]))):
+            result = self.client.post('/api/perpetual/replay', headers=self.headers,
+                                      json={'start': '2024-01-01', 'as_of': '2024-07-01'})
+        self.assertEqual(result.status_code, 200, result.json)
+        self.assertEqual(result.json['replay']['curve'][-1]['date'], '2024-07-01')
+        self.assertEqual(result.json['buyhold']['curve'][-1]['date'], '2024-07-01')
+        self.assertEqual(result.json['meta']['anchors'], ['2024-01-01', '2024-07-01'])

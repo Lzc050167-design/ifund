@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { Button, Card, Input, Progress, Select, Space, Statistic, Table, Tag, message, Row, Col } from 'antd'
 import { SyncOutlined } from '@ant-design/icons'
 import request from '../../api/request'
@@ -20,7 +20,8 @@ export default function ManagerPage() {
   // 采集范围: presetId 为空 = 全量(2.7万只, 极慢, 不建议); 选镜像预设则只采集其基金
   const [presets, setPresets] = useState<{ id: number; name: string }[]>([])
   const [scopePreset, setScopePreset] = useState<number | undefined>()
-  const pollRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const [pollVersion, setPollVersion] = useState(0)
+  const running = task?.status === 'running'
 
   const loadData = useCallback(async () => {
     setLoading(true)
@@ -48,24 +49,28 @@ export default function ManagerPage() {
       .catch(() => undefined)
   }, [])
 
-  const pollTick = useCallback(async () => {
-    try {
-      const res = await request.get('/fund_manager/task/running')
-      const data = res.data as RunningTask | null
-      if (data && data.status === 'running') {
+  useEffect(() => {
+    let active = true
+    let timer: ReturnType<typeof setTimeout>
+    let refresh = pollVersion > 0
+    const tick = async () => {
+      try {
+        const { data } = await request.get<RunningTask | null>('/fund_manager/task/latest')
+        if (!active) return
         setTask(data)
-        pollRef.current = setTimeout(pollTick, 3000)
-      } else {
-        setTask(null)
-        loadData()
-        loadStats()
+        if (data?.status === 'running') {
+          refresh = true
+          timer = setTimeout(tick, 3000)
+        } else if (refresh) {
+          await Promise.all([loadData(), loadStats()])
+        }
+      } catch {
+        if (active) message.error('经理采集状态暂时无法读取，请刷新重试')
       }
-    } catch {
-      setTask(null)
     }
-  }, [loadData, loadStats])
-
-  useEffect(() => () => { if (pollRef.current) clearTimeout(pollRef.current) }, [])
+    void tick()
+    return () => { active = false; clearTimeout(timer) }
+  }, [pollVersion, loadData, loadStats])
 
   const startSync = async () => {
     try {
@@ -73,7 +78,7 @@ export default function ManagerPage() {
         params: scopePreset ? { presetId: scopePreset } : {},
       })
       message.info('采集任务已启动')
-      pollTick()
+      setPollVersion((n) => n + 1)
     } catch (e: unknown) {
       const msg = (e as { response?: { data?: { detail?: string } } })?.response?.data?.detail
       message.warning(msg || '启动失败')
@@ -123,8 +128,8 @@ export default function ManagerPage() {
     <Space direction="vertical" style={{ width: '100%' }} size="middle">
       <Card size="small">
         <Space wrap>
-          <Button type="primary" icon={<SyncOutlined spin={!!task} />} onClick={startSync} disabled={!!task}>
-            {task ? '采集中…' : '采集经理数据'}
+          <Button type="primary" icon={<SyncOutlined spin={running} />} onClick={startSync} disabled={running}>
+            {running ? '采集中…' : '采集经理数据'}
           </Button>
           <Select
             value={scopePreset}
@@ -144,10 +149,11 @@ export default function ManagerPage() {
             <Select.Option value="uncovered">未采集</Select.Option>
           </Select>
         </Space>
+        {task?.last_error && <div role="alert">{task.last_error}</div>}
         {task && (
           <Progress
-            percent={task.total_count ? Math.round(task.current_count / task.total_count * 100) : 0}
-            format={() => `${task.current_count}/${task.total_count} 成功${task.success_count} 失败${task.fail_count}`}
+            percent={task.target_count ? Math.round(task.current_count / task.target_count * 100) : 0}
+            format={() => `${task.current_count}/${task.target_count} 成功${task.success_count} 失败${task.fail_count}`}
             style={{ marginTop: 8 }}
           />
         )}

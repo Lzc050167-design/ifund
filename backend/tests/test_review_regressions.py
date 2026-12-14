@@ -37,10 +37,10 @@ class GenerationTests(unittest.TestCase):
         }
         with (
             patch.object(perpetual_router.loader, 'load_universe', side_effect=lambda _: [dict(f) for f in universe]),
-            patch.object(perpetual_router.loader, 'load_nav_series', side_effect=lambda code, as_of: series[code]),
+            patch.object(perpetual_router.loader, 'load_nav_with_basis',
+                         side_effect=lambda code, as_of: (series[code], 'synthetic')),
             patch.object(perpetual_router.loader, 'current_tenure_days', return_value=2000),
             patch.object(perpetual_router.loader, 'load_quarter_holdings', return_value={}),
-            patch.object(perpetual_router, 'return_series', return_value=([], 'synthetic')),
         ):
             result = perpetual_router.build_result()
             again = perpetual_router.build_result()

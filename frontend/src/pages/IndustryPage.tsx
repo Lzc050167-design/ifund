@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import {
   Button,
   Card,
@@ -58,6 +58,7 @@ interface RunningTask {
   current_count: number
   success_count: number
   fail_count: number
+  last_error?: string
   executor_ip: string
 }
 
@@ -84,7 +85,7 @@ export default function IndustryPage() {
   const [emTask, setEmTask] = useState<RunningTask | null>(null)
   const [editing, setEditing] = useState<IndustryRow | null>(null)
   const [form] = Form.useForm()
-  const timer = useRef<number | null>(null)
+  const [pollVersion, setPollVersion] = useState(0)
 
   const loadStats = useCallback(async () => {
     const [s, b] = await Promise.all([
@@ -108,52 +109,39 @@ export default function IndustryPage() {
     }
   }, [page, pageSize, market, status, keyword])
 
-  const pollTasks = useCallback(async () => {
-    const [sw, em] = await Promise.all([
-      request.get<RunningTask>('/stock_industry/task/running', { params: { type: 'sw' } }),
-      request.get<RunningTask>('/stock_industry/task/running', { params: { type: 'em' } }),
-    ])
-    setSwTask(sw.data || null)
-    setEmTask(em.data || null)
-    return Boolean(sw.data) || Boolean(em.data)
-  }, [])
+  useEffect(() => { void loadStats() }, [loadStats])
+  useEffect(() => { void loadList() }, [loadList])
 
   useEffect(() => {
-    loadStats()
-  }, [loadStats])
-  useEffect(() => {
-    loadList()
-  }, [loadList])
-
-  // 有运行中任务时轮询进度，结束后刷新统计/列表
-  useEffect(() => {
+    let active = true
+    let timer: ReturnType<typeof setTimeout>
+    let wasRunning = pollVersion > 0
     const tick = async () => {
-      const running = await pollTasks()
-      if (!running && timer.current) {
-        window.clearInterval(timer.current)
-        timer.current = null
-        loadStats()
-        loadList()
+      try {
+        const [sw, em] = await Promise.all(['sw', 'em'].map((type) =>
+          request.get<RunningTask | null>('/stock_industry/task/latest', { params: { type } })))
+        if (!active) return
+        setSwTask(sw.data)
+        setEmTask(em.data)
+        if ([sw.data, em.data].some((task) => task?.status === 'running')) {
+          wasRunning = true
+          timer = setTimeout(tick, 2000)
+        } else if (wasRunning) {
+          await Promise.all([loadStats(), loadList()])
+        }
+      } catch {
+        if (active) message.error('行业采集状态暂时无法读取，请刷新重试')
       }
     }
-    tick()
-    return () => {
-      if (timer.current) window.clearInterval(timer.current)
-    }
-  }, [])
-
-  const ensurePolling = () => {
-    if (!timer.current) {
-      timer.current = window.setInterval(pollTasks, 2000)
-    }
-  }
+    void tick()
+    return () => { active = false; clearTimeout(timer) }
+  }, [pollVersion, loadStats, loadList])
 
   const startTask = async (kind: 'sw' | 'em') => {
     try {
       await request.post(`/stock_industry/sync/${kind}`)
       message.success(kind === 'sw' ? '已启动申万采集' : '已启动东财兜底')
-      ensurePolling()
-      pollTasks()
+      setPollVersion((n) => n + 1)
     } catch (e: unknown) {
       const detail = (e as { response?: { data?: { detail?: string } } })?.response?.data?.detail
       message.error(detail || '启动失败')
@@ -163,7 +151,7 @@ export default function IndustryPage() {
   const terminate = async (taskId: number) => {
     await request.post(`/stock_industry/task/${taskId}/terminate`)
     message.info('已请求终止')
-    pollTasks()
+    setPollVersion((n) => n + 1)
   }
 
   const openEdit = (row: IndustryRow) => {
@@ -324,6 +312,7 @@ export default function IndustryPage() {
                   </span>
                   <Tag color="green">成功 {swTask.success_count}</Tag>
                   <Tag color="red">失败 {swTask.fail_count}</Tag>
+                  {swTask.last_error && <span role="alert">{swTask.last_error}</span>}
                 </Space>
               </>
             ) : (
@@ -363,10 +352,11 @@ export default function IndustryPage() {
                 <Space wrap size="small">
                   <Tag color={emRunning ? 'processing' : 'default'}>{emTask.status}</Tag>
                   <span>
-                    {emTask.current_count}/{emTask.target_count} 只
+                    {emTask.current_count}/{emTask.target_count} 项
                   </span>
                   <Tag color="green">成功 {emTask.success_count}</Tag>
                   <Tag color="red">失败 {emTask.fail_count}</Tag>
+                  {emTask.last_error && <span role="alert">{emTask.last_error}</span>}
                 </Space>
               </>
             ) : (

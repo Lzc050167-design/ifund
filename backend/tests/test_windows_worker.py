@@ -54,3 +54,33 @@ class WindowsWorkerTests(unittest.TestCase):
                 for path in directory.iterdir():
                     path.unlink()
                 directory.rmdir()
+
+    def test_large_filtered_selection_reaches_worker_intact(self):
+        import json
+        import tempfile
+        backend = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            worker = root / 'receiver.py'
+            worker.write_text(
+                "import json,sys\nfrom app.common.worker_base import parse_args\n"
+                "print(json.dumps(parse_args(sys.argv[1:])[1]))\n", 'utf8')
+            source = """
+from app import db
+from app.config import BACKEND_DIR
+from app.common.sync_launcher import start_sync_task
+import os, time
+db.init_db((BACKEND_DIR/'schema_sqlite.sql').read_text('utf8'))
+from app.db.migrations import migrate
+migrate(db.get_db())
+task = start_sync_task('fixture', os.environ['TEST_RECEIVER'], codes=[f'{i:06}' for i in range(6000)])
+while db.select_one('fetch_tasks', {'id':task})['status']=='running':
+    time.sleep(.05)
+"""
+            env = {**os.environ, 'DB_PATH': str(root / 'test.db'), 'IFUND_RUNTIME_DIR': str(root),
+                   'PYTHONPATH': str(backend), 'TEST_RECEIVER': str(worker)}
+            run = subprocess.run([sys.executable, '-c', source], cwd=backend, env=env, timeout=20,
+                                 capture_output=True)
+            self.assertEqual(run.returncode, 0, run.stderr[-500:])
+            self.assertEqual(json.loads((root/'tasks/task-1.log').read_text('utf8')),
+                             [f'{i:06}' for i in range(6000)])

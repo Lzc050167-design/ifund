@@ -28,10 +28,13 @@ def parse_args(argv):
     """None means all; an explicit empty selection means no targets."""
     parser = argparse.ArgumentParser()
     parser.add_argument('task_id', type=int)
-    parser.add_argument('--codes', default=None)
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument('--codes', default=None)
+    selection.add_argument('--codes-stdin', action='store_true')
     parser.add_argument('--fund-types', default='', dest='fund_types')
     args = parser.parse_args(argv)
-    codes = [code.strip() for code in args.codes.split(',') if code.strip()] if args.codes is not None else None
+    raw = sys.stdin.buffer.read().decode('utf-8') if args.codes_stdin else args.codes
+    codes = [code.strip() for code in raw.split(',') if code.strip()] if raw is not None else None
     return args.task_id, codes, [value.strip() for value in args.fund_types.split(',') if value.strip()]
 
 
@@ -77,15 +80,29 @@ def run_worker(task_id, codes, fund_types, process_one) -> None:
         status, error = _safe_process(process_one, code)
         counts['current_count'] += 1
         counts[{'success': 'success_count', 'skip': 'skip_count', 'fail': 'fail_count'}[status]] += 1
-        now = datetime.datetime.now(datetime.timezone.utc).isoformat()
-        fields = {**counts, 'heartbeat_at': now, 'updated_at': now}
+        fields = counts.copy()
         if error:
             fields['last_error'] = error
-        database.update('fetch_tasks', {'id': task_id, 'status': 'running'}, fields)
+        record_progress(task_id, fields)
+    finish_task(task_id, counts['current_count'], counts['fail_count'])
+
+
+def record_progress(task_id, fields):
+    """Only live progress extends the supervisor's idle deadline."""
+    now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    database.update('fetch_tasks', {'id': task_id, 'status': 'running'},
+                    {**fields, 'heartbeat_at': now, 'updated_at': now})
+
+
+def finish_task(task_id, total, failed, detail=''):
+    """Preserve cancellation and distinguish partial data from complete success."""
     status = 'finished'
-    if counts['fail_count']:
-        status = 'failed' if counts['fail_count'] == len(targets) else 'partial'
-    database.update('fetch_tasks', {'id': task_id, 'status': 'running'}, {'status': status})
+    if failed:
+        status = 'failed' if failed >= total else 'partial'
+    fields = {'status': status}
+    if detail:
+        fields['last_error'] = detail
+    record_progress(task_id, fields)
 
 
 def main(process_one) -> None:

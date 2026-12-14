@@ -56,6 +56,13 @@ def task_running():
     return jsonify(task_support.get_running(task_type))
 
 
+@bp.get("/task/latest")
+def latest_task():
+    """Return the last outcome even after the worker has stopped."""
+    kind = EM_TASK if request.args.get("type") == "em" else SW_TASK
+    return jsonify(database.select_one("fetch_tasks", {"task_type": f"eq.{kind}", "order": "id.desc"}))
+
+
 @bp.post("/task/<int:task_id>/terminate")
 @jwt_required()
 def terminate(task_id):

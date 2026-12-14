@@ -18,12 +18,7 @@ import threading
 import time
 import uuid
 
-from app.config import BACKEND_DIR, load_config
-
-
-def runtime_path() -> Path:
-    """Allow isolated smoke-test instances to keep their control and backup files separate."""
-    return Path(os.getenv('IFUND_RUNTIME_DIR') or BACKEND_DIR / 'runtime').resolve()
+from app.config import BACKEND_DIR, load_config, runtime_path
 
 
 def database_path() -> Path:
@@ -197,6 +192,36 @@ def serve(port: int = 8000) -> None:
             (runtime / 'stop.request').unlink(missing_ok=True)
 
 
+def stop_supervisor(runtime: Path) -> bool:
+    """Stop the identified supervisor and its child without terminating a PID from disk."""
+    record_path = runtime / 'supervisor.json'
+    try:
+        instance = json.loads(record_path.read_text('utf-8'))['instance']
+    except FileNotFoundError:
+        return False
+    path = database_path()
+    try:
+        with database_lock(path.with_suffix(path.suffix + '.supervisor')):
+            # Acquiring the OS lock proves the recorded supervisor is no longer running.
+            # Preserve server.json: a manually started or surviving child server may own it.
+            record_path.unlink(missing_ok=True)
+            stop_path = runtime / 'supervisor.stop'
+            if stop_path.exists() and stop_path.read_text('utf-8').strip() == instance:
+                stop_path.unlink(missing_ok=True)
+            return False
+    except RuntimeError:
+        pass  # A live supervisor owns the lock; request an acknowledged graceful stop.
+    (runtime / 'supervisor.stop').write_text(instance, encoding='utf-8')
+    for _ in range(100):
+        try:
+            if json.loads(record_path.read_text('utf-8')).get('instance') != instance:
+                return True
+        except FileNotFoundError:
+            return True
+        time.sleep(.5)
+    raise RuntimeError('Supervisor stop was not acknowledged; inspect runtime/supervisor.log')
+
+
 def main() -> None:
     """Management commands are intentionally local filesystem operations, not API routes."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -217,9 +242,10 @@ def main() -> None:
         print('恢复并校验完成；原数据库已备份为 pre-restore')
     elif args.command == 'status':
         print(record_path.read_text('utf-8') if record_path.exists() else '{"status": "stopped"}')
-    elif not record_path.exists():
-        print('服务已停止')
     else:
+        if stop_supervisor(runtime) or not record_path.exists():
+            print('服务已停止')
+            return
         record = json.loads(record_path.read_text('utf-8'))
         (runtime / 'stop.request').write_text(record['instance'], 'utf-8')
         for _ in range(100):

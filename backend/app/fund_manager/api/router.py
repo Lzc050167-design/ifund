@@ -35,6 +35,8 @@ def sync():
         codes = [it["code"] for it in items if it.get("code")]
         if not codes:
             return jsonify({'detail': '预设镜像为空，未启动全量采集'}), 400
+    if codes is None and not database.select_one("funds"):
+        return jsonify({"detail": "当前基金名单为空，请先同步基金名单"}), 400
     task_id = start_sync_task("fetch_fund_manager", _WORKER_SCRIPT, codes=codes)
     return jsonify({"task_id": task_id})
 

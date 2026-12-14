@@ -58,7 +58,7 @@ def ai_analyze(code):
 @bp.post('/<code>/ai-analyze/cancel')
 @jwt_required()
 def cancel_analysis(code):
-    """Stop between provider calls; the active call has a 30 second read timeout."""
+    """Request cancellation on the next provider stream event or round boundary."""
     active = _ACTIVE.get((current_user_id(), code))
     if active:
         active.set()

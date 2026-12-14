@@ -59,20 +59,54 @@ def latest_unit_nav(code: str) -> tuple[str, float] | None:
     return None
 
 
-def return_series(code: str, as_of: str | None = None, start_at: str | None = None
+def return_series(code: str, as_of: str | None = None, start_at: str | None = None,
+                  *, minimum_coverage: tuple[str, int] | None = None
                   ) -> tuple[list[tuple[str, float]], str]:
-    """Use one complete return basis; accumulated NAV is never spliced into unit NAV."""
+    """Use one return basis, preferring daily data when a daily coverage requirement is supplied."""
     today = as_of or datetime.date.today().isoformat()
-    cumulative = database.select('fund_cum_return', {'fund_code': f'eq.{code}',
-                                 'trade_date': f'lte.{today}', 'order': 'trade_date.asc'})
+    if minimum_coverage is not None:
+        return _returns_with_daily_coverage(code, today, *minimum_coverage)
+    cumulative = _history_rows('fund_cum_return', code, today)
     if len(cumulative) >= 2:
-        if any(r.get('cum_return') is None or not math.isfinite(r['cum_return']) or r['cum_return'] <= -100
-               for r in cumulative):
-            return [], 'unavailable_invalid_cumulative_return'
-        if start_at is None or cumulative[0]['trade_date'] <= start_at:
-            return [(r['trade_date'], 1 + r['cum_return'] / 100) for r in cumulative], 'provider_cumulative_return'
-    rows = database.select('fund_nav', {'fund_code': f'eq.{code}', 'trade_date': f'lte.{today}',
-                                      'order': 'trade_date.asc'})
+        series, basis = _cumulative_growth_series(cumulative)
+        if not series or start_at is None or cumulative[0]['trade_date'] <= start_at:
+            return series, basis
+    return _daily_growth_series(_history_rows('fund_nav', code, today))
+
+
+def _history_rows(table: str, code: str, end: str, start: str | None = None) -> list[dict]:
+    params = [('fund_code', f'eq.{code}'), ('trade_date', f'lte.{end}'), ('order', 'trade_date.asc')]
+    if start is not None:
+        params.append(('trade_date', f'gte.{start}'))
+    return database.select(table, params)
+
+
+def _returns_with_daily_coverage(code: str, end: str, start: str, minimum: int
+                                 ) -> tuple[list[tuple[str, float]], str]:
+    daily, daily_basis = _daily_growth_series(_history_rows('fund_nav', code, end, start))
+    if len(daily) >= minimum:
+        return daily, daily_basis
+
+    cumulative = _history_rows('fund_cum_return', code, end, start)
+    if len(cumulative) >= max(2, minimum):
+        first = datetime.date.fromisoformat(cumulative[0]['trade_date'])
+        last = datetime.date.fromisoformat(cumulative[-1]['trade_date'])
+        # Four points per calendar week on average allows for holidays and rejects chart sampling.
+        if len(cumulative) * 7 >= ((last - first).days + 1) * 4:
+            series, basis = _cumulative_growth_series(cumulative)
+            if series:
+                return series, basis
+    return daily, daily_basis
+
+
+def _cumulative_growth_series(rows: list[dict]) -> tuple[list[tuple[str, float]], str]:
+    if any(row.get('cum_return') is None or not math.isfinite(row['cum_return']) or row['cum_return'] <= -100
+           for row in rows):
+        return [], 'unavailable_invalid_cumulative_return'
+    return [(row['trade_date'], 1 + row['cum_return'] / 100) for row in rows], 'provider_cumulative_return'
+
+
+def _daily_growth_series(rows: list[dict]) -> tuple[list[tuple[str, float]], str]:
     if len(rows) < 2 or any(r.get('daily_return') is None or not math.isfinite(r['daily_return'])
                             or r['daily_return'] <= -100 for r in rows[1:]):
         return [], 'unavailable_missing_total_return'

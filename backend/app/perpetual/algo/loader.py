@@ -6,7 +6,7 @@ from datetime import date, datetime, timedelta
 from app import db as database
 from app.fund_nav.crud.nav_crud import return_series
 
-from .params import (MAX_SCALE, MIN_SCALE, NAME_EXCLUDES,
+from .params import (MAX_SCALE, MIN_NAV_DAYS, MIN_SCALE, NAME_EXCLUDES,
                      NAV_START, TYPE_PREFIXES)
 
 
@@ -61,14 +61,19 @@ def current_tenure_days(code: str, as_of: str | None = None) -> int:
 
 
 def load_nav_series(code: str, as_of: str | None = None, *, include_future: bool = False) -> list[tuple[str, float]]:
-    """Consistent total-return index, cut off at as_of unless replay prices are requested."""
+    """Load the return index for replay or historical selection."""
+    return load_nav_with_basis(code, as_of, include_future=include_future)[0]
+
+
+def load_nav_with_basis(code: str, as_of: str | None = None, *, include_future: bool = False
+                        ) -> tuple[list[tuple[str, float]], str]:
+    """Load a single return basis with enough observations for the selection window when available."""
     if as_of:
         t = datetime.strptime(as_of, "%Y-%m-%d").date()
         start = (t - timedelta(days=6 * 365)).isoformat()
     else:
         start = NAV_START
-    series, _basis = return_series(code, as_of=None if include_future else as_of)
-    return [(day, value) for day, value in series if day >= start]
+    return return_series(code, as_of=None if include_future else as_of, minimum_coverage=(start, MIN_NAV_DAYS))
 
 
 def latest_disclosed_quarter(as_of: str) -> str:

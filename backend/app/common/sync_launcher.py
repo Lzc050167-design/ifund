@@ -13,7 +13,7 @@ def start_sync_task(task_type: str, worker_script: str, *, codes=None, fund_type
         raise ValueError("筛选结果为空，未启动采集")
     extra: list[str] = []
     if codes:
-        extra += ["--codes", ",".join(codes)]
+        extra.append("--codes-stdin")
     if fund_types:
         extra += ["--fund-types", ",".join(fund_types)]
     python_exe = None
@@ -24,4 +24,5 @@ def start_sync_task(task_type: str, worker_script: str, *, codes=None, fund_type
         python_exe = "python3"
     return task_runner.launch_worker(
         worker_script, task_type, extra_args=extra, python_exe=python_exe, env=env,
+        input_text=",".join(codes) if codes else None,
     )

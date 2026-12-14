@@ -10,6 +10,11 @@ from dotenv import load_dotenv
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 
 
+def runtime_path() -> Path:
+    """Allow isolated smoke-test instances to keep their control and backup files separate."""
+    return Path(os.getenv('IFUND_RUNTIME_DIR') or BACKEND_DIR / 'runtime').resolve()
+
+
 def load_config() -> None:
     """Environment takes precedence over the UTF-8 backend/.env file."""
     load_dotenv(BACKEND_DIR / '.env', override=False, encoding='utf-8')

@@ -60,6 +60,8 @@ def resolve_targets(args, json_body=None):
     if fund_params or detail_params:
         _, items = database.list_funds_with_details(fund_params, detail_params, 0, 100000, [])
         return [i["code"] for i in items], []
+    if not database.select_one('funds'):
+        raise ValueError("当前基金名单为空，请先同步基金名单")
     return None, []
 
 

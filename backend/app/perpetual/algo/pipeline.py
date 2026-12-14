@@ -7,7 +7,7 @@ from datetime import datetime
 import numpy as np
 
 from . import diversify, quality as quality_mod
-from .params import (ALIGN_START, LAMBDA_DIV, MAX_PER_COMPANY, MIN_COMMON_DAYS,
+from .params import (ALGORITHM_VERSION, ALIGN_START, LAMBDA_DIV, MAX_PER_COMPANY, MIN_COMMON_DAYS,
                      MIN_NAV_DAYS, MIN_TENURE_DAYS, MU_STYLE, N_STYLE_AXES,
                      TARGET_HOLDINGS, WMAX)
 
@@ -17,16 +17,19 @@ def _share_key(name: str) -> str:
 
 
 def _apply_hard_gate(funds: list[dict], nav_by_code: dict, tenure_by_code: dict,
-                     as_of: str | None) -> list[dict]:
+                     as_of: str | None) -> tuple[list[dict], int, int]:
     passed = []
+    short_tenure = short_nav = 0
     for f in funds:
         code = f["code"]
         tenure = tenure_by_code.get(code, 0)
         if tenure < MIN_TENURE_DAYS:
+            short_tenure += 1
             continue
         series = nav_by_code.get(code) or []
         check_series = [(d, v) for d, v in series if d <= as_of] if as_of else series
         if len(check_series) < MIN_NAV_DAYS:
+            short_nav += 1
             continue
         f["tenure_days"] = tenure
         f["dates"] = [d for d, _ in series]
@@ -41,7 +44,7 @@ def _apply_hard_gate(funds: list[dict], nav_by_code: dict, tenure_by_code: dict,
             if base_nav and base_nav > 0:
                 f["ytd"] = (check_series[-1][1] / base_nav - 1) * 100
         passed.append(f)
-    return passed
+    return passed, short_tenure, short_nav
 
 
 def _score_quality(funds: list[dict], holdings_by_code: dict,
@@ -202,11 +205,13 @@ def run(funds: list[dict], nav_by_code: dict, tenure_by_code: dict,
     # pylint: disable=too-many-locals
     """五阶段流水线主入口。"""
     universe_n = len(funds)
-    passed = _apply_hard_gate(funds, nav_by_code, tenure_by_code, as_of)
+    passed, short_tenure, short_nav = _apply_hard_gate(funds, nav_by_code, tenure_by_code, as_of)
     passed_n = len(passed)
     scored = _score_quality(passed, holdings_by_code, as_of)
     if not scored:
-        return {"error": f"过门后不足 {TARGET_HOLDINGS} 只可打分基金（过门 {passed_n}）"}
+        return {"error": (f"可打分基金不足 {TARGET_HOLDINGS} 只（过门 {passed_n}，"
+                          f"任期不足 {MIN_TENURE_DAYS} 天 {short_tenure} 只，"
+                          f"日频记录不足 {MIN_NAV_DAYS} 条 {short_nav} 只）")}
     scored_n = len(scored)
     pool, dedup_removed = _dedup_shares(scored)
     aligned, common = _align_window(pool, as_of)
@@ -258,7 +263,8 @@ def run(funds: list[dict], nav_by_code: dict, tenure_by_code: dict,
                  "style_axis_var": [round(float(v), 4) for v in axes_var],
                  "lambda_div": LAMBDA_DIV, "mu_style": MU_STYLE,
                  "wmax": WMAX, "as_of": as_of, "solver": solver_meta,
-                 "algorithm_version": "local-reliability-v1", "return_basis": "provider_total_return",
+                 "algorithm_version": ALGORITHM_VERSION, "return_basis": "provider_total_return",
+                 "min_nav_days": MIN_NAV_DAYS,
                  "simulation_kind": "current_universe_historical_simulation",
                  "limitations": "使用当前候选池、规模和经理信息，存在幸存者偏差；历史曲线不是当时可执行的业绩"},
         "holdings": holdings_out,

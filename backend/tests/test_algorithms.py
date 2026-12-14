@@ -1,6 +1,7 @@
 """Deterministic numerical regressions; no external market data."""
 from __future__ import annotations
 
+from datetime import date, timedelta
 from pathlib import Path
 import unittest
 
@@ -8,7 +9,9 @@ import numpy as np
 
 from app import db
 from app.db.sqlite import SqliteDatabase
-from app.perpetual.algo import diversify, replay
+from app.perpetual.algo import diversify, loader, pipeline, replay
+from app.perpetual.algo.params import MIN_NAV_DAYS
+from app.perpetual.api.router import build_result
 from app.fund_nav.crud import nav_crud
 
 
@@ -62,6 +65,47 @@ class ReturnSeriesTests(unittest.TestCase):
             db.insert('fund_cum_return', {'fund_code': '000001', 'trade_date': day, 'cum_return': value})
         values, _ = nav_crud.return_series('000001', as_of='2024-01-03')
         self.assertEqual(values, [('2024-01-02', 1.1), ('2024-01-03', 1.2)])
+
+    def test_perpetual_selects_daily_chain_when_cumulative_history_is_too_short(self):
+        code = '000001'
+        days = [(date(2021, 1, 1) + timedelta(days=i)).isoformat() for i in range(MIN_NAV_DAYS)]
+        db.insert('fund_details', {'fund_code': code, 'fund_name': 'Sample', 'fund_type': '股票型', 'scale': 10})
+        db.batch_insert('fund_nav', [{'fund_code': code, 'trade_date': day, 'daily_return': 0.1} for day in days])
+        db.batch_insert('fund_cum_return', [{'fund_code': code, 'trade_date': day, 'cum_return': 10}
+                                           for day in (days[0], days[1])])
+
+        series = loader.load_nav_series(code, days[-1])
+        self.assertEqual(len(series), MIN_NAV_DAYS)
+        self.assertAlmostEqual(series[-1][1], 1.001 ** (MIN_NAV_DAYS - 1))
+        [basis] = build_result([code], as_of=days[-1])['meta']['data_basis']
+        self.assertEqual(basis['return_source'], 'provider_daily_growth_chain')
+        self.assertEqual(basis['nav_date'], days[-1])
+        self.assertEqual(nav_crud.return_series(code, as_of=days[-1])[1], 'provider_cumulative_return')
+
+        db.batch_insert('fund_cum_return', [{'fund_code': code, 'trade_date': day, 'cum_return': 10}
+                                           for day in days[2:]])
+        [basis] = build_result([code], as_of=days[-1])['meta']['data_basis']
+        self.assertEqual(basis['return_source'], 'provider_daily_growth_chain')
+
+        db.update('fund_nav', {'fund_code': code, 'trade_date': days[-1]}, {'daily_return': None})
+        [basis] = build_result([code], as_of=days[-1])['meta']['data_basis']
+        self.assertEqual(basis['return_source'], 'provider_cumulative_return')
+
+    def test_perpetual_rejects_sparse_cumulative_chart_with_enough_points(self):
+        days = [(date(2021, 1, 1) + timedelta(days=2 * i)).isoformat() for i in range(MIN_NAV_DAYS)]
+        db.batch_insert('fund_cum_return', [{'fund_code': '000001', 'trade_date': day, 'cum_return': 10}
+                                           for day in days])
+        self.assertEqual(loader.load_nav_series('000001', days[-1]), [])
+
+    def test_perpetual_reports_funds_below_the_600_record_gate(self):
+        dates = [(date(2023, 7, 1) + timedelta(days=i)).isoformat() for i in range(600)]
+        funds = [{'code': code} for code in ('passes', 'short', 'new-manager')]
+        nav = [(day, 1) for day in dates]
+        result = pipeline.run(funds, {'passes': nav, 'short': nav[:-1], 'new-manager': nav},
+                              {'passes': 1095, 'short': 1095, 'new-manager': 1094}, {})
+        self.assertIn('过门 1', result['error'])
+        self.assertIn('记录不足 600 条 1 只', result['error'])
+        self.assertIn('任期不足 1095 天 1 只', result['error'])
 
 
 class ReplayTests(unittest.TestCase):

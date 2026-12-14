@@ -3,12 +3,14 @@ from __future__ import annotations
 
 import shutil
 from contextlib import closing
+import json
 import sqlite3
 import unittest
+from unittest.mock import patch
 import uuid
 from pathlib import Path
 
-from app.local_service import backup_database, restore_database, database_lock
+from app.local_service import backup_database, restore_database, database_lock, stop_supervisor
 
 
 class ServiceTests(unittest.TestCase):
@@ -49,3 +51,14 @@ class ServiceTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 with database_lock(self.path):
                     self.fail('A second service acquired the same database lock')
+
+    def test_stale_supervisor_record_preserves_manual_service_stop_fallback(self):
+        runtime = self.root / 'runtime'
+        runtime.mkdir()
+        (runtime / 'supervisor.json').write_text(json.dumps({'instance': 'stale-supervisor', 'pid': 1}), 'utf-8')
+        server = {'instance': 'manual-server', 'pid': 2}
+        (runtime / 'server.json').write_text(json.dumps(server), 'utf-8')
+        with patch('app.local_service.database_path', return_value=self.path), patch('app.local_service.time.sleep'):
+            self.assertFalse(stop_supervisor(runtime))
+        self.assertFalse((runtime / 'supervisor.json').exists())
+        self.assertEqual(json.loads((runtime / 'server.json').read_text('utf-8')), server)

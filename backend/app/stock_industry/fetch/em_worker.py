@@ -23,10 +23,13 @@ os.chdir(_BACKEND_DIR)
 # pylint: disable=wrong-import-position
 import time
 
+import requests
+
 import akshare as ak  # pylint: disable=import-error
 
 from app import db as database
 from app.common import worker_base
+from app.common.parent_watch import watch_parent
 from app.stock_industry.crud import industry_crud
 
 SLEEP_SEC = 0.6
@@ -34,7 +37,7 @@ SLEEP_SEC = 0.6
 
 def _log(msg: str) -> None:
     """worker 子进程 stderr 被父进程 DEVNULL 吞掉，关键诊断信息单独落文件。"""
-    path = Path(_BACKEND_DIR) / "logs" / "industry_worker.log"
+    path = Path(os.getenv("IFUND_RUNTIME_DIR") or Path(_BACKEND_DIR) / "runtime") / "industry_worker.log"
     path.parent.mkdir(exist_ok=True)
     with open(path, "a", encoding="utf-8") as handle:
         handle.write(f"[em] {msg}\n")
@@ -62,16 +65,27 @@ def _hk_industry(code: str) -> str:
 
 def _is_terminated(task_id: int) -> bool:
     task = database.select_one("fetch_tasks", {"id": f"eq.{task_id}"})
-    return task is None or task.get("status") == "terminated"
+    return task is None or task.get("status") != "running"
 
 
-def _reclassify_overseas(held, names) -> int:
+def _reclassify_overseas(candidates, names) -> int | None:
     """把「6 位数字但不在 A 股全集」的持仓改判海外（韩股/退市）；离线，不计采集进度。"""
+    # The disclosure directory contains mainland A shares and listed depositary receipts.
+    # Only positive matches are conclusive here. Absences still require the exchange master.
+    try:
+        response = requests.get("https://www.cninfo.com.cn/new/data/szse_stock.json", timeout=(5, 20))
+        response.raise_for_status()
+        domestic = {row["code"] for row in response.json()["stockList"] if row["category"] in ("A股", "CDR")}
+        candidates = [code for code in candidates if code not in domestic]
+    except (requests.RequestException, ValueError, TypeError, KeyError) as exc:
+        _log(f"巨潮证券目录不可用，使用交易所名单：{exc}")
+    if not candidates:
+        return 0
     master = _a_master()
     if not master:
-        return 0
+        return None
     moved = 0
-    for code in industry_crud.uncovered_held(held, markets=("A",)):
+    for code in candidates:
         if code not in master:
             industry_crud.upsert_industry(code, names.get(code, ""), market="OTHER")
             moved += 1
@@ -83,12 +97,22 @@ def run(task_id: int) -> None:
     held = industry_crud.held_codes()
     names = industry_crud.held_names()
 
-    moved = _reclassify_overseas(held, names)
+    candidates = industry_crud.uncovered_held(held, markets=("A",))
     targets = industry_crud.uncovered_held(held, markets=("HK",))
-    _log(f"改判海外 {moved} 只；待补港股 {len(targets)} 只")
-
-    database.update("fetch_tasks", {"id": task_id}, {"target_count": len(targets)})
+    worker_base.record_progress(task_id, {"target_count": len(targets) + int(bool(candidates))})
     success = fail = current = 0
+    errors = []
+    if candidates:
+        moved = _reclassify_overseas(candidates, names)
+        current = 1
+        if moved is None:
+            fail = 1
+            errors.append("A 股名单未能取得，已保留原市场分类")
+        else:
+            success = 1
+            _log(f"校验 A 股名单，改判海外 {moved} 只")
+        worker_base.record_progress(task_id, {"current_count": current, "success_count": success,
+                                             "fail_count": fail, "last_error": "；".join(errors)})
     terminated = False
     for code in targets:
         current += 1
@@ -99,22 +123,26 @@ def run(task_id: int) -> None:
             success += 1
         else:
             fail += 1
-        database.update("fetch_tasks", {"id": task_id}, {
+        worker_base.record_progress(task_id, {
             "current_count": current, "success_count": success, "fail_count": fail,
         })
         if _is_terminated(task_id):
             terminated = True
             break
         time.sleep(SLEEP_SEC)
-    database.update("fetch_tasks", {"id": task_id},
-                    {"status": "terminated" if terminated else "finished"})
+    if not terminated:
+        missing_hk = fail - len(errors)
+        if missing_hk:
+            errors.append(f"有 {missing_hk} 只港股的行业未能取得")
+        worker_base.finish_task(task_id, current, fail, "；".join(errors))
 
 
 if __name__ == "__main__":
+    watch_parent()
     _task_id, _, _ = worker_base.parse_args(sys.argv[1:])
     try:
         run(_task_id)
     except Exception as _exc:  # pylint: disable=broad-exception-caught
         _log(f"worker 异常退出：{_exc}")
-        database.update("fetch_tasks", {"id": _task_id}, {"status": "terminated"})
+        worker_base.finish_task(_task_id, 1, 1, f"行业采集失败：{_exc}")
         raise

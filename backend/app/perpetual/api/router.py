@@ -12,7 +12,6 @@ from app import db as database
 from app.common.validation import confirmed_date
 from app.preset_access import current_user_id
 from app.reconcile.targets import validate_result
-from app.fund_nav.crud.nav_crud import return_series
 from app.perpetual.algo import loader, pipeline, replay
 
 bp = Blueprint("perpetual", __name__, url_prefix="/api/perpetual")
@@ -22,7 +21,8 @@ def build_result(codes: list[str] | None = None, diagnose: list[str] | None = No
                  include_cloud: bool = False, as_of: str | None = None) -> dict:
     """共享入口：加载数据 + 跑引擎（HTTP 与 CLI 复用）。"""
     universe = loader.load_universe(codes)
-    nav_by_code = {f["code"]: loader.load_nav_series(f["code"], as_of) for f in universe}
+    series_by_code = {f["code"]: loader.load_nav_with_basis(f["code"], as_of) for f in universe}
+    nav_by_code = {code: series for code, (series, _) in series_by_code.items()}
     tenure_by_code = {f["code"]: loader.current_tenure_days(f["code"], as_of) for f in universe}
     holdings_by_code = {f["code"]: loader.load_quarter_holdings(f["code"], as_of) for f in universe}
     inputs = [universe, nav_by_code, tenure_by_code, holdings_by_code, as_of, diagnose]
@@ -31,10 +31,10 @@ def build_result(codes: list[str] | None = None, diagnose: list[str] | None = No
                           diagnose_codes=diagnose, include_cloud=include_cloud, as_of=as_of)
     result.setdefault('meta', {}).update(data_version=digest,
                                         generated_at=datetime.datetime.now(datetime.timezone.utc).isoformat(),
-                                        data_basis=[{'code': code, 'return_source': return_series(code, as_of)[1],
+                                        data_basis=[{'code': code, 'return_source': basis,
                                                      'nav_date': series[-1][0] if series else None,
                                                      'holdings_quarters': sorted(holdings_by_code.get(code, {}))}
-                                                    for code, series in nav_by_code.items()])
+                                                    for code, (series, basis) in series_by_code.items()])
     return result
 
 
@@ -89,6 +89,7 @@ def run_replay():
         step_months=data.get("step_months", 6),
         keep_rank=data.get("keep_rank", 20),
         max_replace=data.get("max_replace", 3),
+        as_of=data.get("as_of"),
     )
     if "error" in result:
         return jsonify(result), 422
@@ -120,7 +121,7 @@ def latest_portfolio():
     """取最近一次保存的结果。"""
     user_id = current_user_id()
     row = database.select_one("perpetual_portfolio", {
-        "user_id": f"eq.{user_id}", "order": "created_at.desc",
+        "user_id": f"eq.{user_id}", "order": "created_at.desc,id.desc",
     })
     if not row:
         return jsonify(None)

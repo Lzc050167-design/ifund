@@ -6,7 +6,7 @@
 
 打开 http://127.0.0.1:8000 。首次使用在登录页选择“注册”，自行设置本机账户；测试账户只存在于隔离验收库，不在正式库中。
 
-以后双击项目目录中的 **启动本机服务.cmd**；结束时双击 **停止本机服务.cmd**。服务关闭窗口后继续运行，重启电脑后需再次启动。当前没有设置开机自启或崩溃自动重启。
+可双击项目目录中的 **启动本机服务.cmd**；结束时双击 **停止本机服务.cmd**。服务关闭窗口后继续运行。安装下方的 Windows 开机自启任务后，电脑重启会自动恢复服务，不需要再次手动启动。
 
 也可在项目根目录用 PowerShell：
 
@@ -20,6 +20,47 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\service.ps1 restart
 脚本固定工作目录、虚拟环境和本地监听地址。重复启动不会新增实例；端口占用会报错，不会终止其他程序。异常退出后可执行 start 重新启动；遗留采集任务会标为 interrupted，需手动重试。
 
 存活检查：/api/health。就绪检查：/api/ready，分别检查数据库可读、schema 匹配、前端已构建。AI 未配置不会影响基础就绪。
+
+## Windows 开机自启
+
+使用 Windows 自带任务计划程序，任务名为 `iFund-Local`。系统启动约 30 秒后尝试运行服务，无需先登录 Windows。运行身份是安装时的当前用户，使用 S4U 后台登录，不保存 Windows 密码、不要求服务拥有管理员权限。安装任务需要以管理员身份打开 PowerShell，仍使用平时运行本项目的 Windows 账户。
+
+在本项目目录执行一次：
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\autostart.ps1 install
+```
+
+安装只注册任务。若当前有手动启动的实例，先正常停止，然后交给任务计划程序启动：
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\service.ps1 stop
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\autostart.ps1 start
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\autostart.ps1 status
+```
+
+`status` 应显示 `installed: true`、`enabled: true`、`state: Running`；网页就绪检查应返回 `ready`。运行中的任务 `last_result_hex` 为 `0x00041301` 是 Windows 的“任务正在运行”状态，不是启动失败。正常停止后结果为 `0`。重复安装更新同一任务；重复启动不创建第二个实例。遇到同名的其他项目任务会报错，不覆盖它。
+
+- 任务运行 `app.service_supervisor`，由它管理 Python 服务子进程。服务异常退出后每隔 1 分钟重试，最多 3 次；主动停止和恢复等待期间的停止都不会再启动服务。超过次数后检查日志，排除故障，再执行 `autostart.ps1 start`。应用恢复由项目自身执行，不依赖 Windows 对任务退出码的重试解释。
+- 不设置运行时长上限；电池供电也可启动，切换到电池不会停止。基础服务启动不等待外网可用，联网数据采集仍取决于实际网络。
+- `service.ps1 stop` / **停止本机服务.cmd** 仍是正常停止入口。主动停止会正常退出，不触发异常恢复；下一次电脑开机仍会启动。需要立即重新启动并保留异常恢复能力时，使用 `autostart.ps1 start`。
+- 原来的 `service.ps1 start/restart` 仍可手动启动，但这类手动实例不由任务计划程序监控。若要交回任务管理，先 `service.ps1 stop`，再 `autostart.ps1 start`。
+- 任务使用固定的项目目录和 `backend/.venv/Scripts/python.exe`，不依赖终端当前目录、PATH、Codex 或前端开发服务器。移动项目目录前，在原位置停用并卸载任务；移动后重新安装。
+
+停用未来的自动启动（不会中断当前运行的服务），或重新启用：
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\autostart.ps1 disable
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\autostart.ps1 enable
+```
+
+彻底移除自启设置时，先 `disable`，再 `service.ps1 stop`，最后执行 `autostart.ps1 uninstall`。卸载只删除此项目任务，保留项目文件、数据库和备份。任务仍在运行时会拒绝卸载，避免遗留无法管理的后台服务。
+
+可用 `autostart.ps1 export` 查看待安装的任务 XML，不修改 Windows 设置。运行错误先检查 `autostart.ps1 status` 的结果码及 `backend/runtime/server.log`、`supervisor.log`、`supervisor-child.log`；若在生成日志前就失败，可用原来的手动启动入口查看 Python 错误。
+
+S4U 不能使用需要 Windows 登录凭据的网络资源或 EFS 加密文件；项目、数据库和 Python 环境应放在本机非 EFS 加密目录。无需登录、权限与密码行为参见 [Microsoft 任务安全上下文说明](https://learn.microsoft.com/en-us/windows/win32/taskschd/security-contexts-for-running-tasks)，重试和运行条件参见 [Microsoft 任务设置说明](https://learn.microsoft.com/en-us/powershell/module/scheduledtasks/new-scheduledtasksettingsset)。
+
+维护验证：常规后端测试包含任务定义检查；真实任务验收仅在管理员终端显式设置 `IFUND_TEST_SCHEDULER=1` 后运行 `tests/test_autostart.py`，会在 `tests/.scratch` 创建独立数据库、中文带空格目录和临时 `iFund-Test-*` 任务，验证异常恢复、主动停止及卸载后清理。测试不会重启电脑。
 
 ## 第一次准备数据
 
@@ -68,7 +109,8 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\service.ps1 start
 - 配置：backend/.env；进程环境优先。默认数据库 backend/data.db；相对 DB_PATH 以 backend 为基准。
 - 密钥：SECRET_KEY 至少 32 字节；未配置时首次生成 backend/.local-secret 并复用。不要提交或公开这两个文件。
 - AI：仅需要时填写 DEEPSEEK_API_KEY。未配置时基础服务可用；未进行真实付费模型验收。
-- AI 一次仅运行一项，最多 6 轮；AI_TIMEOUT_SECONDS 默认 150 秒（允许 10–300 秒），外部请求读超时 30 秒。取消在请求边界生效。
+- AI 一次仅运行一项，最多 6 轮。AI_TIMEOUT_SECONDS 默认 150 秒（允许 10–300 秒）。每轮按任务剩余时间设置读取超时，后端在接收模型回复和保存结果时检查取消和总时限。
+- 遇到连接中断、回复流残缺或临时限流时，系统会在剩余时限内重试当前轮次，每次分析合计最多额外请求 2 次。重试可能产生额外的模型用量。密钥无效或余额不足时会直接提示。已有结果只在新分析通过校验后更新。
 - 服务日志：backend/runtime/server.log，2 MB × 5 滚动；启动诊断见 launcher.err.log。
 - 采集日志：backend/runtime/tasks/task-ID.log。任务逐项最多尝试 3 次；300 秒无进展会停止并记录失败。
 - 本机运行状态：backend/runtime/server.json。停止通过实例随机标识请求退出，不凭旧 PID 杀进程。

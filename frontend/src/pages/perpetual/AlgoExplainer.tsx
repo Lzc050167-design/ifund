@@ -2,7 +2,11 @@ import { Drawer, Typography } from 'antd'
 
 const { Paragraph, Title, Text } = Typography
 
-export default function AlgoExplainer({ open, onClose }: { open: boolean; onClose: () => void }) {
+export default function AlgoExplainer({ open, onClose, minNavDays }: {
+  open: boolean
+  onClose: () => void
+  minNavDays?: number
+}) {
   return (
     <Drawer title="永续组合算法详解" open={open} onClose={onClose} width={560}>
       <Typography>
@@ -14,7 +18,8 @@ export default function AlgoExplainer({ open, onClose }: { open: boolean; onClos
 
         <Title level={5}>五层引擎</Title>
         <Paragraph>
-          <Text strong>① 硬门槛</Text>：经理任期 ≥ 3年、规模 2~400亿、净值 ≥ 750天、
+          <Text strong>① 硬门槛</Text>：经理任期 ≥ 3年、规模 2~400亿、
+          {minNavDays ? `日频记录 ≥ ${minNavDays} 条` : '具备足够的日频记录'}，
           排除持有期/定开类（名称含"年/月/季"）。
         </Paragraph>
         <Paragraph>

@@ -5,7 +5,7 @@ from __future__ import annotations
 MIN_TENURE_DAYS = 1095
 MIN_SCALE = 2.0
 MAX_SCALE = 400.0
-MIN_NAV_DAYS = 750
+MIN_NAV_DAYS = 600
 NAME_EXCLUDES = ("年", "月", "季")
 TYPE_PREFIXES = ("混合型-偏股", "混合型-灵活", "混合型-股债平衡", "股票型")
 
@@ -17,6 +17,7 @@ W_TENURE = 0.10
 W_DRIFT = 0.10
 
 # ── 选择 / 权重 ──
+ALGORITHM_VERSION = "local-reliability-v2"
 TARGET_HOLDINGS = 10
 LAMBDA_DIV = 0.6
 WMAX = 0.20

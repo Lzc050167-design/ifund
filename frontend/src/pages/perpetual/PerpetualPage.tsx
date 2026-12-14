@@ -5,7 +5,7 @@ import {
 } from 'antd'
 import { ThunderboltOutlined, HistoryOutlined, InfoCircleOutlined } from '@ant-design/icons'
 import dayjs from 'dayjs'
-import request from '../../api/request'
+import request, { errorDetail } from '../../api/request'
 import PortfolioCharts from '../position/PortfolioCharts'
 import FundDetailModal from '../fund/components/FundDetailModal'
 import AlgoExplainer from './AlgoExplainer'
@@ -42,7 +42,7 @@ export default function PerpetualPage() {
   const [presets, setPresets] = useState<Preset[]>([])
   const [presetId, setPresetId] = useState<number | undefined>(() => {
     const v = localStorage.getItem('perpetual_preset')
-    return v ? +v : 1
+    return v === null ? undefined : Number(v)
   })
   const [asOf, setAsOf] = useState<string | undefined>()
   const [replayStart, setReplayStart] = useState<string>('2024-01-01')
@@ -59,11 +59,13 @@ export default function PerpetualPage() {
         if (data && data.result) {
           setResult(data.result)
           setSavedAt(data.created_at)
-          if (data.preset_id) setPresetId(data.preset_id)
+          setPresetId((previous) => previous ?? data.preset_id ?? undefined)
         }
       })
       .catch(() => undefined)
   }, [])
+
+  const selectedPreset = presetId === 0 || presets.some((p) => p.id === presetId) ? presetId : undefined
 
   const onPresetChange = (v: number) => {
     setPresetId(v)
@@ -71,7 +73,7 @@ export default function PerpetualPage() {
   }
 
   const perf = useMemo(() => {
-    if (!result?.backtest?.curve.length) return null
+    if (!result?.backtest?.curve?.length) return null
     const curve = result.backtest.curve
     return {
       ytd: ytdReturn(curve),
@@ -83,22 +85,22 @@ export default function PerpetualPage() {
 
   const runPerpetual = async () => {
     setLoading(true)
-    setResult(null)
+    setSavedAt(null)
     try {
       const body: Record<string, unknown> = {}
-      if (presetId) body.preset_id = presetId
+      if (selectedPreset) body.preset_id = selectedPreset
       if (asOf) body.as_of = asOf
       const res = await request.post('/perpetual/run', body, { timeout: 300000 })
       if (res.data.error) {
         message.error(res.data.error)
       } else {
         setResult(res.data)
-        request.post('/perpetual/save', { result: res.data, preset_id: presetId, as_of: asOf })
+        await request.post('/perpetual/save', { result: res.data, preset_id: selectedPreset || null, as_of: asOf })
           .then(() => setSavedAt(new Date().toISOString().slice(0, 19).replace('T', ' ')))
-          .catch(() => undefined)
+          .catch((error) => message.error(errorDetail(error, '组合已生成，保存失败')))
       }
     } catch (e: unknown) {
-      message.error(`请求失败: ${(e as Error).message}`)
+      message.error(errorDetail(e, '生成组合失败'))
     } finally {
       setLoading(false)
     }
@@ -108,8 +110,8 @@ export default function PerpetualPage() {
     setReplayLoading(true)
     setReplayResult(null)
     try {
-      const body: Record<string, unknown> = { start: replayStart }
-      if (presetId) body.preset_id = presetId
+      const body: Record<string, unknown> = { start: replayStart, as_of: asOf }
+      if (selectedPreset) body.preset_id = selectedPreset
       const res = await request.post('/perpetual/replay', body, { timeout: 600000 })
       if (res.data.error) {
         message.error(res.data.error)
@@ -117,7 +119,7 @@ export default function PerpetualPage() {
         setReplayResult(res.data)
       }
     } catch (e: unknown) {
-      message.error(`回放失败: ${(e as Error).message}`)
+      message.error(errorDetail(e, '回放失败'))
     } finally {
       setReplayLoading(false)
     }
@@ -136,7 +138,7 @@ export default function PerpetualPage() {
         return <Progress percent={+((v / maxW) * 100).toFixed(1)} format={() => `${(v * 100).toFixed(1)}%`} size="small" />
       },
     },
-    { title: '质量', dataIndex: 'quality', key: 'quality', width: 70, render: (v: number) => v.toFixed(3) },
+    { title: '质量', dataIndex: 'quality', key: 'quality', width: 70, render: (v?: number) => v?.toFixed(3) ?? '-' },
     { title: '公司', dataIndex: 'company', key: 'company', width: 90, ellipsis: true },
     {
       title: '股票仓', dataIndex: 'position_stock', key: 'pos', width: 70,
@@ -164,16 +166,16 @@ export default function PerpetualPage() {
         description="当前候选池/经理资料存在幸存者偏差；重筛于下一交易收盘执行，默认未计费用及申赎延迟。历史曲线不代表当时可实现的业绩。" />
       <Card size="small">
         <Space wrap>
-          <Button type="primary" icon={<ThunderboltOutlined />} loading={loading} onClick={runPerpetual}>
+          <Button type="primary" icon={<ThunderboltOutlined />} loading={loading} disabled={selectedPreset === undefined} onClick={runPerpetual}>
             生成永续组合
           </Button>
           <Select
-            placeholder="选择预设" style={{ minWidth: 200 }}
-            value={presetId} onChange={onPresetChange}
-            options={presets.map((p) => ({ label: p.name, value: p.id }))}
+            placeholder="选择预设或全部基金" style={{ minWidth: 200 }}
+            value={selectedPreset} onChange={onPresetChange}
+            options={[{ label: '全部基金', value: 0 }, ...presets.map((p) => ({ label: p.name, value: p.id }))]}
           />
           <DatePicker
-            placeholder="决策日T(可选)"
+            placeholder="决策日 / 回放截止日"
             onChange={(_, ds) => setAsOf(Array.isArray(ds) ? ds[0] || undefined : ds || undefined)}
           />
           <DatePicker
@@ -181,7 +183,7 @@ export default function PerpetualPage() {
             defaultValue={dayjs('2024-01-01')}
             onChange={(_, ds) => setReplayStart(Array.isArray(ds) ? ds[0] || '2024-01-01' : ds || '2024-01-01')}
           />
-          <Button icon={<HistoryOutlined />} loading={replayLoading} onClick={runReplay}>
+          <Button icon={<HistoryOutlined />} loading={replayLoading} disabled={selectedPreset === undefined} onClick={runReplay}>
             重筛回放
           </Button>
           <Button icon={<InfoCircleOutlined />} onClick={() => setDrawerOpen(true)}>
@@ -192,11 +194,11 @@ export default function PerpetualPage() {
 
       {result && (
         <>
-          <Alert
+          {result.stats && result.meta && <Alert
             type="info" showIcon
             message={`候选 ${result.stats.universe} → 过门 ${result.stats.passed_gate} → 打分 ${result.stats.scored} → 去重 -${result.stats.dedup_removed} → 对齐 ${result.stats.aligned_pool}（${result.stats.common_days} 交易日） · PC1 方差 ${(result.meta.pc1_var_ratio * 100).toFixed(1)}% · λ=${result.meta.lambda_div} μ=${result.meta.mu_style} wmax=${result.meta.wmax}`}
-          />
-          <Card title={`永续组合持仓（${result.meta.n_selected} 只）`} size="small"
+          />}
+          <Card title={`永续组合持仓（${result.holdings.length} 只）`} size="small"
             extra={savedAt ? <span style={{ fontSize: 12, color: token.colorTextTertiary }}>保存于 {savedAt}</span> : undefined}>
             <Table
               dataSource={result.holdings} columns={columns} rowKey="code"
@@ -204,7 +206,7 @@ export default function PerpetualPage() {
             />
           </Card>
 
-          {result.backtest.curve.length > 0 && (
+          {result.backtest && result.backtest.curve?.length > 0 && (
             <>
               <Card size="small">
                 <Row gutter={16}>
@@ -256,7 +258,7 @@ export default function PerpetualPage() {
           )}
 
           <Row gutter={16}>
-            <Col span={12}>
+            {result.diversification && <Col span={12}>
               <Card size="small" title="分散度">
                 <Row gutter={8}>
                   <Col span={8}>
@@ -272,17 +274,17 @@ export default function PerpetualPage() {
                   </Col>
                 </Row>
               </Card>
-            </Col>
-            <Col span={12}>
+            </Col>}
+            {result.meta && <Col span={12}>
               <Card size="small" title="风格轴方差占比">
                 <Space>
                   <Tag>PC1(β) {(result.meta.pc1_var_ratio * 100).toFixed(1)}%</Tag>
-                  {result.meta.style_axis_var.map((v, i) => (
+                  {result.meta.style_axis_var?.map((v, i) => (
                     <Tag key={i}>PC{i + 2} {(v * 100).toFixed(1)}%</Tag>
                   ))}
                 </Space>
               </Card>
-            </Col>
+            </Col>}
           </Row>
 
           {result.cloud && result.cloud.length > 0 && <StyleScatter cloud={result.cloud} onOpenDetail={setDetailCode} />}
@@ -297,7 +299,7 @@ export default function PerpetualPage() {
         />
       )}
 
-      <AlgoExplainer open={drawerOpen} onClose={() => setDrawerOpen(false)} />
+      <AlgoExplainer open={drawerOpen} onClose={() => setDrawerOpen(false)} minNavDays={result?.meta?.min_nav_days} />
       <FundDetailModal code={detailCode} open={detailCode !== null} onClose={() => setDetailCode(null)} />
     </Space>
   )

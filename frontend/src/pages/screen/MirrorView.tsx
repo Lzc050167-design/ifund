@@ -96,11 +96,12 @@ export default function MirrorView({
 
   // --- AI 分析流式状态 ---
   const [analyzingCode, setAnalyzingCode] = useState<string | null>(null)
-  const [streamText, setStreamText] = useState('')
+  const [retryNotice, setRetryNotice] = useState('')
   const [streamDone, setStreamDone] = useState(false)
   const [elapsed, setElapsed] = useState(0)
   const [aiResult, setAiResult] = useState<Record<string, unknown> | null>(null)
-  const [parseError, setParseError] = useState('')
+  const savedAnalysis = latest.find((fund) => fund.code === analyzingCode)?.ai
+    ?? mirrorItems.find((fund) => fund.code === analyzingCode)?.ai
   // --- ReAct 浮窗（记录分析过程多轮进展）---
   const [reactSteps, setReactSteps] = useState<ReActStep[]>([])
   const [reactStatus, setReactStatus] = useState<'idle' | 'running' | 'done' | 'error'>('idle')
@@ -110,7 +111,6 @@ export default function MirrorView({
   const [promptSystem, setPromptSystem] = useState('')
   const [promptUser, setPromptUser] = useState('')
   const abortRef = useRef<AbortController | null>(null)
-  const streamTextRef = useRef('')
 
   const loadPrompt = useCallback(async () => {
     try {
@@ -155,12 +155,10 @@ export default function MirrorView({
 
   const handleAnalyze = async (code: string, name?: string) => {
     setAnalyzingCode(code)
-    setStreamText('')
-    streamTextRef.current = ''
+    setRetryNotice('')
     setStreamDone(false)
     setElapsed(0)
     setAiResult(null)
-    setParseError('')
     setReactSteps([])
     setReactStatus('running')
     setReactError('')
@@ -196,6 +194,7 @@ export default function MirrorView({
 
       while (true) {
         const { done, value } = await reader.read()
+        if (ctrl.signal.aborted) return
         if (done) break
         buffer += decoder.decode(value, { stream: true })
 
@@ -206,12 +205,10 @@ export default function MirrorView({
           if (!line.startsWith('data: ')) continue
           try {
             const evt = JSON.parse(line.slice(6))
-            if (evt.type === 'chunk') {
-              setStreamText((prev) => {
-                streamTextRef.current = prev + evt.text
-                return streamTextRef.current
-              })
+            if (evt.type === 'retry') {
+              setRetryNotice(`${evt.detail}，正在自动重试（第 ${evt.attempt} 次）。`)
             } else if (evt.type === 'round') {
+              setRetryNotice('')
               setReactSteps((prev) => [
                 ...prev,
                 {
@@ -234,26 +231,24 @@ export default function MirrorView({
               completed = true
               setStreamDone(true)
               setReactStatus('error')
-              setReactError(evt.detail ?? '')
-              message.error(`分析失败: ${evt.detail}`)
+              setReactError(evt.detail || '本次分析未能完成')
             }
           } catch { /* skip malformed */ }
         }
       }
       reader.releaseLock()
-      if (!completed) throw new Error('分析连接中断，未收到完整结果；原分析结果未被覆盖')
+      if (!completed) throw new Error('分析连接已中断，刷新列表可查看最近保存的结果。')
     } catch (err: unknown) {
-      if (err instanceof Error && err.name === 'AbortError') {
-        message.info('已取消分析')
-      } else {
+      if (!ctrl.signal.aborted) {
         setReactStatus('error')
         const detail = err instanceof Error ? err.message : `${code} AI 分析失败`
         setReactError(detail)
-        message.error(detail)
       }
     } finally {
-      setStreamDone(true)
-      abortRef.current = null
+      if (abortRef.current === ctrl) {
+        setStreamDone(true)
+        abortRef.current = null
+      }
     }
   }
 
@@ -313,7 +308,7 @@ export default function MirrorView({
       return (
         <Popconfirm
           title="AI 定性分析"
-          description="将调用 AI 流式分析该基金，约需 30-60 秒"
+          description="将调用 AI 分析该基金，完成后自动保存结果。"
           okText="开始分析"
           cancelText="取消"
           onConfirm={() => handleAnalyze(row.code, row.name)}
@@ -462,7 +457,7 @@ export default function MirrorView({
         title={
           <Space>
             <ThunderboltOutlined style={{ color: '#1890ff' }} />
-            <span>{streamDone ? `分析完成：${analyzingCode}` : `正在分析：${analyzingCode}`}</span>
+            <span>{analyzingCode} · {streamDone ? (aiResult ? '分析完成' : '本次分析未完成') : '正在分析'}</span>
           </Space>
         }
         open={analyzingCode !== null}
@@ -481,7 +476,7 @@ export default function MirrorView({
               AI 正在分析中，已等待 {elapsed} 秒…
             </div>
             <div style={{ marginTop: 8, fontSize: 12, opacity: 0.45 }}>
-              首次分析需调用 AI Agent（含工具调用），通常 30-60 秒
+              {retryNotice || '正在核验基金数据并生成结论。'}
             </div>
           </div>
         ) : aiResult ? (
@@ -601,22 +596,14 @@ export default function MirrorView({
             )}
           </div>
         ) : (
-          <div style={{ textAlign: 'center', padding: '32px 0' }}>
-            {parseError ? (
-              <>
-                <div style={{ color: '#ff4d4f', marginBottom: 12 }}>{parseError}</div>
-                <pre style={{
-                  maxHeight: 400, overflow: 'auto', margin: 0, padding: 12,
-                  borderRadius: 6, fontSize: 12, whiteSpace: 'pre-wrap', wordBreak: 'break-all',
-                  background: 'var(--ant-color-bg-container)', color: 'var(--ant-color-text)',
-                }}>
-                  {streamText}
-                </pre>
-              </>
-            ) : (
-              <Spin />
+          <Space direction="vertical" style={{ width: '100%' }}>
+            <Alert type="warning" showIcon message={reactError || '本次分析未完成'} />
+            {savedAnalysis && (
+              <Card size="small" title="上次保存的分析" extra={savedAnalysis.analyzed_at?.replace('T', ' ').slice(0, 19)}>
+                {savedAnalysis.verdict}
+              </Card>
             )}
-          </div>
+          </Space>
         )}
       </Modal>
 
@@ -736,7 +723,6 @@ export default function MirrorView({
           onClose={() => {
             setReactStatus('idle')
             setReactSteps([])
-            setReactError('')
           }}
         />
       )}

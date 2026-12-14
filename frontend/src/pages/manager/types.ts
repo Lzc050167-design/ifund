@@ -37,7 +37,8 @@ export interface RunningTask {
   id: number
   task_type: string
   status: string
-  total_count: number
+  last_error?: string
+  target_count: number
   current_count: number
   success_count: number
   fail_count: number

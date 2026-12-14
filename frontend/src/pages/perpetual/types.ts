@@ -22,6 +22,7 @@ export interface PerpetualStats {
 
 export interface PerpetualMeta {
   target_holdings: number
+  min_nav_days?: number
   n_selected: number
   align_start: string
   nav_as_of: string
@@ -76,11 +77,11 @@ export interface CloudPoint {
 }
 
 export interface PerpetualResult {
-  stats: PerpetualStats
-  meta: PerpetualMeta
+  stats?: PerpetualStats
+  meta?: PerpetualMeta
   holdings: PerpetualHolding[]
-  diversification: Diversification
-  backtest: Backtest
+  diversification?: Diversification
+  backtest?: Backtest
   diagnostics?: Diagnostic[]
   cloud?: CloudPoint[]
   error?: string

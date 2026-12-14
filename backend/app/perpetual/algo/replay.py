@@ -6,21 +6,22 @@ from datetime import date, datetime, timedelta
 
 import numpy as np
 
+from app.common.validation import confirmed_date
 from . import diversify, loader, pipeline
-from .params import TARGET_HOLDINGS, WMAX
+from .params import ALGORITHM_VERSION, TARGET_HOLDINGS, WMAX
 
 
 def _share_key(name: str) -> str:
     return re.sub(r"[A-Za-z]+$", "", name).strip()
 
 
-def _anchors(start: str, step_months: int) -> list[str]:
+def _anchors(start: str, step_months: int, end: str) -> list[str]:
     if not isinstance(step_months, int) or not 1 <= step_months <= 120:
         raise ValueError('step_months 必须为 1~120 的整数')
     t = datetime.strptime(start, "%Y-%m-%d").date()
-    today = date.today()
+    cutoff = date.fromisoformat(end)
     out = []
-    while t <= today:
+    while t <= cutoff:
         out.append(t.isoformat())
         m = t.month - 1 + step_months
         y = t.year + m // 12
@@ -157,13 +158,16 @@ def simulate(nav_by_code: dict, schedules: list[dict], start: str, end: str,
 
 def run_replay(codes: list[str] | None = None, start: str = "2024-01-01",
                step_months: int = 6, keep_rank: int = 20,
-               max_replace: int = 3) -> dict:
+               max_replace: int = 3, as_of: str | None = None) -> dict:
     """定期重筛回放主入口。"""
     if not isinstance(keep_rank, int) or not TARGET_HOLDINGS <= keep_rank <= 200:
         raise ValueError('keep_rank 超出范围')
     if not isinstance(max_replace, int) or not 0 <= max_replace <= TARGET_HOLDINGS:
         raise ValueError('max_replace 超出范围')
-    anchors = _anchors(start, step_months)
+    end = date.today().isoformat() if as_of is None else confirmed_date(as_of)
+    if confirmed_date(start) > end:
+        raise ValueError('回放起点不能晚于截止日')
+    anchors = _anchors(start, step_months, end)
     if len(anchors) < 2:
         return {"error": "锚点不足（start 太近或 step_months 太大）"}
     universe = loader.load_universe(codes)
@@ -183,7 +187,7 @@ def run_replay(codes: list[str] | None = None, start: str = "2024-01-01",
                               if prev_codes else ([row['code'] for row in fresh], []))
             try:
                 weights = _weights_at(current, {code: loader.load_nav_series(code, anchor) for code in current}, anchor)
-                next_day = min((day for series in nav_by_code.values() for day, _ in series if day > anchor),
+                next_day = min((day for series in nav_by_code.values() for day, _ in series if anchor < day <= end),
                                default=None)
                 if next_day is None or any(next_day not in dict(nav_by_code.get(code, [])) for code in current):
                     raise ValueError('下一交易日缺少入场价格，保留此前持仓')
@@ -194,7 +198,6 @@ def run_replay(codes: list[str] | None = None, start: str = "2024-01-01",
         if note:
             schedules.append({'signal_date': anchor, 'error': note})
         turnover.append({'anchor': anchor, 'kept': len(prev_codes), 'swaps': swaps, 'note': note})
-    end = date.today().isoformat()
     try:
         stitched, execution_events = simulate(nav_by_code, schedules, start, end)
         first = next((event for event in schedules if 'codes' in event), None)
@@ -229,9 +232,9 @@ def run_replay(codes: list[str] | None = None, start: str = "2024-01-01",
         }
 
     return {
-        "meta": {"start": start, "step_months": step_months,
+        "meta": {"start": start, "as_of": end, "step_months": step_months,
                  "keep_rank": keep_rank, "max_replace": max_replace,
-                 "anchors": anchors, "algorithm_version": "local-reliability-v1", "fee_rate": 0,
+                 "anchors": anchors, "algorithm_version": ALGORITHM_VERSION, "fee_rate": 0,
                  "execution": "next_observed_trading_close", "return_basis": "provider_total_return",
                  "simulation_kind": "current_universe_historical_simulation",
                  "limitations": "当前候选池/经理任期近似，存在幸存者偏差；默认未计手续费和申赎延迟"},

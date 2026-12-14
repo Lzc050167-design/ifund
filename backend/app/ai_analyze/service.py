@@ -14,16 +14,22 @@ import os
 import re
 import threading
 import time
+import urllib.request
 from collections.abc import Iterator
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import requests
+from urllib3.exceptions import InvalidHeader
+from urllib3.util.retry import Retry
 
 from app import db as database
+from app.common.network import local_proxy_address
 from app.common.validation import fund_code
 from .validation import AnalysisResult
 
 _ANALYSIS_SLOT = threading.Lock()
+_MAX_RETRIES = 2
 
 logger = logging.getLogger(__name__)
 
@@ -79,44 +85,158 @@ def reset_prompt(key: str) -> None:
 
 # ---------- DeepSeek 配置 ----------
 
+def _windows_proxy_fallback(url: str) -> dict | None:
+    """NO_PROXY alone hides the Windows system proxy from urllib and requests."""
+    if os.name != "nt" or requests.utils.should_bypass_proxies(url, no_proxy=None):
+        return None
+    if requests.utils.select_proxy(url, requests.utils.get_environ_proxies(url)):
+        return None
+    if urllib.request.proxy_bypass_registry(urlsplit(url).hostname or ""):
+        return None
+    return urllib.request.getproxies_registry()
+
+
 def _deepseek_config() -> dict:
     """读取 DeepSeek 配置；缺少 API Key 时报错。"""
     key = os.getenv("DEEPSEEK_API_KEY")
     if not key:
         raise RuntimeError("未配置 DEEPSEEK_API_KEY（backend/.env）")
+    base_url = os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com").rstrip("/")
     return {
         "key": key,
-        "base_url": os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com").rstrip("/"),
+        "base_url": base_url,
+        "proxies": _windows_proxy_fallback(base_url),
         "model": os.getenv("DEEPSEEK_MODEL", "deepseek-v4-pro"),
     }
 
 
-def _chat(cfg: dict, messages: list, tools: list | None = None,
+def _check_analysis_active(cfg: dict) -> None:
+    if cfg.get('cancel') and cfg['cancel'].is_set():
+        raise RuntimeError('分析已取消')
+    if time.monotonic() >= cfg['deadline']:
+        raise RuntimeError('分析超过总时限，结果未保存')
+
+
+class _TemporaryFailure(RuntimeError):
+    """A provider failure that can be retried without replaying earlier tool rounds."""
+
+    def __init__(self, detail: str, retry_after: float = 0, *, try_direct: bool = False):
+        super().__init__(detail)
+        self.retry_after = retry_after
+        self.try_direct = try_direct
+
+
+def _read_chat_stream(response, cfg: dict) -> tuple[dict, dict, str]:
+    """Assemble one complete assistant turn, including interleaved tool arguments."""
+    message = {"role": "assistant", "content": ""}
+    calls = {}
+    usage = {}
+    finish = None
+    for line in response.iter_lines():
+        _check_analysis_active(cfg)
+        if not line.startswith(b"data:"):
+            continue
+        data = line[5:].strip()
+        if data == b"[DONE]":
+            if finish:
+                if calls:
+                    if any(not c["id"] or not c["function"]["name"] for c in calls.values()):
+                        raise _TemporaryFailure("DeepSeek 返回的工具调用不完整")
+                    message["tool_calls"] = [calls[i] for i in sorted(calls)]
+                return message, usage, finish
+            break
+        chunk = json.loads(data)
+        if chunk.get("error"):
+            raise RuntimeError("DeepSeek 在生成回复时返回错误")
+        usage = chunk.get("usage") or usage
+        for choice in chunk.get("choices", []):
+            delta = choice.get("delta") or {}
+            for field in ("content", "reasoning_content"):
+                if delta.get(field):
+                    message[field] = message.get(field, "") + delta[field]
+            for part in delta.get("tool_calls") or []:
+                call = calls.setdefault(part["index"], {"type": "function", "id": "",
+                                                        "function": {"name": "", "arguments": ""}})
+                call["id"] += part.get("id") or ""
+                for field in ("name", "arguments"):
+                    call["function"][field] += (part.get("function") or {}).get(field) or ""
+            finish = choice.get("finish_reason") or finish
+    raise _TemporaryFailure("DeepSeek 回复中断，未收到完整结果")
+
+
+def _chat_once(cfg: dict, messages: list, tools: list | None = None,
           max_tokens: int = 5000) -> tuple[dict, dict, str]:
-    """调用 DeepSeek chat/completions（非流式，单轮），返回 (message, usage, finish_reason)。"""
+    """流式读取单轮回复，使活跃的长回复不触发空闲读取超时。"""
     payload = {
         "model": cfg["model"],
         "messages": messages,
         "max_tokens": max_tokens,
         "temperature": 0.2,
+        "reasoning_effort": "low",
+        "stream": True,
+        "stream_options": {"include_usage": True},
     }
     if tools:
         payload["tools"] = tools
     try:
-        resp = requests.post(
+        with requests.post(
             f"{cfg['base_url']}/chat/completions",
             headers={"Authorization": f"Bearer {cfg['key']}", "Content-Type": "application/json"},
-            json=payload,
-            timeout=(5, min(30, max(1, cfg.get("deadline", time.monotonic() + 30) - time.monotonic()))),
-        )
+            json=payload, stream=True, proxies=cfg["proxies"],
+            timeout=(min(5, max(0.001, cfg["deadline"] - time.monotonic())),
+                     max(0.001, cfg["deadline"] - time.monotonic())),
+        ) as resp:
+            if resp.status_code in (408, 429, 500, 502, 503, 504):
+                try:
+                    delay = Retry().get_retry_after(resp) or 0
+                except (InvalidHeader, OverflowError):
+                    delay = 0
+                raise _TemporaryFailure(f"DeepSeek 服务繁忙或暂时不可用（HTTP {resp.status_code}）", delay)
+            if resp.status_code != 200:
+                raise RuntimeError(f"DeepSeek API 返回 {resp.status_code}，请检查服务配置")
+            try:
+                return _read_chat_stream(resp, cfg)
+            except (ValueError, AttributeError, TypeError, KeyError) as exc:
+                raise _TemporaryFailure("DeepSeek 返回的数据片段不完整") from exc
+    except requests.exceptions.ProxyError as exc:
+        routes = cfg['proxies'] or requests.utils.get_environ_proxies(cfg['base_url'])
+        proxy = requests.utils.select_proxy(cfg['base_url'], routes)
+        if local_proxy_address(proxy):
+            raise _TemporaryFailure("本机代理连接失败，请确认代理已启动", try_direct=True) from exc
+        raise _TemporaryFailure("无法连接配置的代理，请检查代理服务") from exc
+    except requests.exceptions.SSLError as exc:
+        if "EOF" in str(exc):
+            raise _TemporaryFailure("与 DeepSeek 的安全连接意外中断") from exc
+        raise RuntimeError("无法验证 DeepSeek 的安全连接，请检查网络或代理配置") from exc
+    except (requests.Timeout, requests.ConnectionError, requests.exceptions.ChunkedEncodingError) as exc:
+        raise _TemporaryFailure("与 DeepSeek 的连接中断或超时") from exc
     except requests.RequestException as exc:
+        _check_analysis_active(cfg)
         raise RuntimeError(f"DeepSeek 请求失败：{exc}") from exc
-    if resp.status_code != 200:
-        raise RuntimeError(f"DeepSeek API 返回 {resp.status_code}，请检查服务配置")
-    data = resp.json()
-    choice = data.get("choices", [{}])[0]
-    message = choice.get("message", {})
-    return message, data.get("usage", {}), choice.get("finish_reason", "")
+
+
+def _chat(cfg: dict, messages: list, tools: list | None):
+    """Retry only the current turn, within a budget shared by the whole analysis."""
+    while True:
+        _check_analysis_active(cfg)
+        try:
+            return _chat_once(cfg, messages, tools)
+        except _TemporaryFailure as exc:
+            _check_analysis_active(cfg)
+            retries = cfg.get("retries", 0)
+            if retries >= _MAX_RETRIES:
+                raise RuntimeError(f"{exc}；自动重试后仍未恢复") from exc
+            delay = max(2 ** retries, exc.retry_after)
+            if delay >= cfg["deadline"] - time.monotonic():
+                raise RuntimeError(f"{exc}；剩余时间不足以再次请求") from exc
+            direct = exc.try_direct
+            cfg["retries"] = retries + 1
+            yield {"type": "retry", "attempt": retries + 1, "detail": str(exc)}
+        if cfg["cancel"] is None:
+            time.sleep(delay)
+        else:
+            cfg["cancel"].wait(delay)
+        cfg["proxies"] = {"http": "", "https": "", "all": ""} if direct else _windows_proxy_fallback(cfg["base_url"])
 
 
 # ---------- ReAct 工具 ----------
@@ -156,7 +276,19 @@ def _execute_tool(name: str, args: dict, bundle: dict) -> dict:
         "nav": {"nav_regime": bundle.get("nav_regime")},
         "caveats": {"data_caveats": bundle.get("data_caveats")},
     }
-    return slices.get(dim, {"detail": f"未知维度 {dim}"})
+    if not isinstance(dim, str) or dim not in slices:
+        return {"detail": f"未知维度 {dim}，请检查 dimension 参数"}
+    return slices[dim]
+
+
+def _tool_observation(function: dict, bundle: dict) -> tuple[dict, dict]:
+    try:
+        args = json.loads(function["arguments"])
+    except (ValueError, TypeError):
+        args = None
+    if not isinstance(args, dict):
+        return {}, {"detail": "工具参数必须是完整的 JSON 对象，请重新调用"}
+    return args, _execute_tool(function["name"], args, bundle)
 
 
 def _summarize_tool_result(result: dict) -> str:
@@ -223,30 +355,25 @@ def _react_loop(cfg: dict, bundle: dict, system_prompt: str, user_prompt: str,
     ]
     rounds = 0
     tool_calls_seen = 0
-    for _ in range(max_rounds):
-        if cfg.get('cancel') and cfg['cancel'].is_set():
-            raise RuntimeError('分析已取消')
-        if time.monotonic() >= cfg.get('deadline', float('inf')):
-            raise RuntimeError('分析超过 150 秒总时限')
-        message, usage, _finish = _chat(cfg, messages, tools=_TOOLS)
+    for round_index in range(max_rounds):
+        _check_analysis_active(cfg)
+        final_round = round_index == max_rounds - 1
+        if final_round:
+            messages.append({"role": "user", "content": "请基于已取得的数据输出最终 JSON。资料不足之处请标明，勿推测。"})
+        message, usage, _finish = yield from _chat(cfg, messages, tools=None if final_round else _TOOLS)
         thought = (message.get("reasoning_content") or "").strip() or (message.get("content") or "").strip()
         tool_calls = message.get("tool_calls")
         if tool_calls:
             rounds += 1
             tool_calls_seen += len(tool_calls)
-            messages.append({
-                "role": "assistant",
-                "content": message.get("content") or "",
-                "tool_calls": tool_calls,
-            })
+            messages.append(message)
             obs_lines: list[str] = []
-            for tc in tool_calls:
+            first_args = {}
+            for index, tc in enumerate(tool_calls):
                 fname = tc["function"]["name"]
-                try:
-                    fargs = json.loads(tc["function"]["arguments"] or "{}")
-                except json.JSONDecodeError:
-                    fargs = {}
-                result = _execute_tool(fname, fargs, bundle)
+                fargs, result = _tool_observation(tc["function"], bundle)
+                if index == 0:
+                    first_args = fargs
                 messages.append({
                     "role": "tool",
                     "tool_call_id": tc["id"],
@@ -259,7 +386,7 @@ def _react_loop(cfg: dict, bundle: dict, system_prompt: str, user_prompt: str,
                 "round": rounds,
                 "thought": thought[:1000],
                 "action": tool_calls[0]["function"]["name"],
-                "args": json.loads(tool_calls[0]["function"]["arguments"] or "{}"),
+                "args": first_args,
                 "observation": "；".join(obs_lines)[:600],
             }
             continue
@@ -269,7 +396,7 @@ def _react_loop(cfg: dict, bundle: dict, system_prompt: str, user_prompt: str,
             try:
                 ai = AnalysisResult.model_validate(_extract_json(content)).model_dump()
             except ValueError as exc:
-                messages.append({"role": "assistant", "content": content})
+                messages.append(message)
                 messages.append({
                     "role": "user",
                     "content": f"你上次的输出未包含有效 JSON（{exc}）。请只输出一个 JSON 对象，不要解释。",
@@ -281,7 +408,7 @@ def _react_loop(cfg: dict, bundle: dict, system_prompt: str, user_prompt: str,
                 "tool_calls": tool_calls_seen, "model": cfg["model"], "usage": usage,
             }
             return
-        messages.append({"role": "assistant", "content": ""})
+        messages.append(message)
         messages.append({"role": "user", "content": "请输出最终 JSON 对象。"})
 
     raise RuntimeError(f"超过最大轮数（{max_rounds}）仍未获得最终结果")
@@ -369,10 +496,7 @@ def analyze_fund_streaming(code: str, cancel=None) -> Iterator[dict]:
         system_prompt = get_prompt('ai_analyze_system', DEFAULT_SYSTEM_PROMPT)
         user_prompt = get_prompt('ai_analyze_user', DEFAULT_USER_PROMPT_TEMPLATE)
         for item in _react_loop(cfg, bundle, system_prompt, user_prompt):
-            if cancel and cancel.is_set():
-                raise RuntimeError('分析已取消')
-            if time.monotonic() >= cfg['deadline']:
-                raise RuntimeError('分析超过总时限，结果未保存')
+            _check_analysis_active(cfg)
             if item.get('type') == 'done':
                 item['ai']['model'] = cfg['model']
                 prompt_hash = hashlib.sha256((system_prompt + '\n' + user_prompt).encode()).hexdigest()
