@@ -32,6 +32,16 @@ def cmd_run(args) -> None:
     def txt(d):
         s = d["stats"]
         m = d["meta"]
+        dealing = m["liquidity"]
+        if dealing["mode"] == "historical":
+            print("历史模拟未核验当时的申赎状态")
+        else:
+            print(f"申赎核验 {dealing['checked_at']}，受限 {dealing['blocked']} 只，"
+                  f"待核实 {dealing['pending']} 只，限大额 {dealing['limited']} 只")
+            selected = {h["code"] for h in d["holdings"]}
+            for item in dealing["items"]:
+                if item["code"] in selected:
+                    print(f"{item['code']} {item['status']} {item['reason']}")
         print(f"候选 {s['universe']} → 过硬门 {s['passed_gate']} → 打分 {s['scored']}"
               f" → 份额去重 -{s['dedup_removed']} → 对齐 {s['aligned_pool']}"
               f"（{s['common_days']} 交易日）")

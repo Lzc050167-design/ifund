@@ -20,7 +20,19 @@ export interface PerpetualStats {
   common_days: number
 }
 
+export interface LiquidityReport {
+  mode: 'current' | 'historical'
+  total: number
+  checked_at: string | null
+  fallback: boolean
+  blocked: number
+  pending: number
+  limited: number
+  items: { code: string; name: string; status: string; reason: string }[]
+}
+
 export interface PerpetualMeta {
+  liquidity?: LiquidityReport
   target_holdings: number
   min_nav_days?: number
   n_selected: number

@@ -6,12 +6,12 @@ from datetime import date, datetime, timedelta
 from app import db as database
 from app.fund_nav.crud.nav_crud import return_series
 
-from .params import (MAX_SCALE, MIN_NAV_DAYS, MIN_SCALE, NAME_EXCLUDES,
+from .params import (MAX_SCALE, MIN_NAV_DAYS, MIN_SCALE,
                      NAV_START, TYPE_PREFIXES)
 
 
 def load_universe(codes: list[str] | None = None) -> list[dict]:
-    """宽口径候选池：规模/类型/名称过滤。"""
+    """宽口径候选池：规模和类型过滤，申赎状态由生成入口单独核验。"""
     params: list[tuple[str, str]] = [
         ("scale", f"gte.{MIN_SCALE}"),
         ("scale", f"lte.{MAX_SCALE}"),
@@ -24,8 +24,6 @@ def load_universe(codes: list[str] | None = None) -> list[dict]:
     universe = []
     for r in rows:
         name = r.get("fund_name") or ""
-        if any(kw in name for kw in NAME_EXCLUDES):
-            continue
         ftype = r.get("fund_type") or ""
         if not any(ftype.startswith(p) for p in TYPE_PREFIXES):
             continue

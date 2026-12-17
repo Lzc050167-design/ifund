@@ -20,7 +20,9 @@ export default function AlgoExplainer({ open, onClose, minNavDays }: {
         <Paragraph>
           <Text strong>① 硬门槛</Text>：经理任期 ≥ 3年、规模 2~400亿、
           {minNavDays ? `日频记录 ≥ ${minNavDays} 条` : '具备足够的日频记录'}，
-          排除持有期/定开类（名称含"年/月/季"）。
+          按基金代码核对申购与赎回状态。暂停、封闭、已确认的最短持有期或定期开放限制会影响入选。
+          状态不明的基金暂缓入选，限大额的基金保留并提示额度。名称中的期限字样只用于提醒查阅合同。
+          历史模拟缺少当时的申赎记录，不套用今天的交易状态。
         </Paragraph>
         <Paragraph>
           <Text strong>② 质量分</Text>：滚动1年夏普中位数(35%) + 夏普稳定性(20%) +

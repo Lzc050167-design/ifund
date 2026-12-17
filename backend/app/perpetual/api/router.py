@@ -12,7 +12,7 @@ from app import db as database
 from app.common.validation import confirmed_date
 from app.preset_access import current_user_id
 from app.reconcile.targets import validate_result
-from app.perpetual.algo import loader, pipeline, replay
+from app.perpetual.algo import liquidity, loader, pipeline, replay
 
 bp = Blueprint("perpetual", __name__, url_prefix="/api/perpetual")
 
@@ -20,7 +20,11 @@ bp = Blueprint("perpetual", __name__, url_prefix="/api/perpetual")
 def build_result(codes: list[str] | None = None, diagnose: list[str] | None = None,
                  include_cloud: bool = False, as_of: str | None = None) -> dict:
     """共享入口：加载数据 + 跑引擎（HTTP 与 CLI 复用）。"""
-    universe = loader.load_universe(codes)
+    universe, dealing = liquidity.screen(loader.load_universe(codes), as_of)
+    if not universe and dealing["total"]:
+        return {"error": (f"无符合申赎条件的基金，受限 {dealing['blocked']} 只，"
+                          f"待核实 {dealing['pending']} 只。请检查申赎数据后重试。"),
+                "meta": {"liquidity": dealing}}
     series_by_code = {f["code"]: loader.load_nav_with_basis(f["code"], as_of) for f in universe}
     nav_by_code = {code: series for code, (series, _) in series_by_code.items()}
     tenure_by_code = {f["code"]: loader.current_tenure_days(f["code"], as_of) for f in universe}
@@ -29,7 +33,7 @@ def build_result(codes: list[str] | None = None, diagnose: list[str] | None = No
     digest = hashlib.sha256(json.dumps(inputs, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
     result = pipeline.run(universe, nav_by_code, tenure_by_code, holdings_by_code,
                           diagnose_codes=diagnose, include_cloud=include_cloud, as_of=as_of)
-    result.setdefault('meta', {}).update(data_version=digest,
+    result.setdefault('meta', {}).update(data_version=digest, liquidity=dealing,
                                         generated_at=datetime.datetime.now(datetime.timezone.utc).isoformat(),
                                         data_basis=[{'code': code, 'return_source': basis,
                                                      'nav_date': series[-1][0] if series else None,

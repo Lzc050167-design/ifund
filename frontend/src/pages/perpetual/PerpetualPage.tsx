@@ -1,3 +1,4 @@
+import axios from 'axios'
 import { useEffect, useMemo, useState } from 'react'
 import {
   Alert, Button, Card, Col, DatePicker, Progress, Row, Select, Space,
@@ -11,7 +12,7 @@ import FundDetailModal from '../fund/components/FundDetailModal'
 import AlgoExplainer from './AlgoExplainer'
 import StyleScatter from './StyleScatter'
 import ReplayCompare from './ReplayCompare'
-import type { PerpetualResult, ReplayResult } from './types'
+import type { LiquidityReport, PerpetualResult, ReplayResult } from './types'
 
 interface Preset { id: number; name: string }
 
@@ -33,8 +34,34 @@ function ytdReturn(curve: { date: string; nav: number }[]): number | null {
   return (end.nav / start.nav - 1) * 100
 }
 
+function DealingReport({ data }: { data: LiquidityReport }) {
+  if (data.mode === 'historical') {
+    return <Alert type="warning" showIcon message="历史模拟未核验当日申赎状态，请勿据此判断当时能否交易。" />
+  }
+  return (
+    <Card size="small">
+      <details>
+        <summary style={{ cursor: 'pointer' }}>
+          申赎核验 · 规模和类型符合 {data.total} 只，受限 {data.blocked} 只，待核实 {data.pending} 只，
+          保留 {data.limited} 只限大额基金　查看明细
+        </summary>
+        <p>天天基金 · {data.checked_at ? dayjs(data.checked_at).format('YYYY-MM-DD HH:mm') : '暂无可用数据'}
+          {data.fallback && data.checked_at ? '（刷新失败，使用近期缓存）' : ''}。
+          受限和待核实的基金暂不入围。申赎状态不能说明每笔份额的持有期限，具体以合同和公告为准。</p>
+        {data.items.length > 0 && <Table size="small" rowKey="code"
+          dataSource={data.items} pagination={{ pageSize: 8, showSizeChanger: false }}
+          columns={[
+            { title: '代码', dataIndex: 'code' }, { title: '基金', dataIndex: 'name' },
+            { title: '状态', dataIndex: 'status' }, { title: '核验说明', dataIndex: 'reason' },
+          ]} />}
+      </details>
+    </Card>
+  )
+}
+
 export default function PerpetualPage() {
   const { token } = theme.useToken()
+  const [failedReport, setFailedReport] = useState<LiquidityReport>()
   const [loading, setLoading] = useState(false)
   const [replayLoading, setReplayLoading] = useState(false)
   const [result, setResult] = useState<PerpetualResult | null>(null)
@@ -85,7 +112,7 @@ export default function PerpetualPage() {
 
   const runPerpetual = async () => {
     setLoading(true)
-    setSavedAt(null)
+    setFailedReport(undefined)
     try {
       const body: Record<string, unknown> = {}
       if (selectedPreset) body.preset_id = selectedPreset
@@ -100,6 +127,7 @@ export default function PerpetualPage() {
           .catch((error) => message.error(errorDetail(error, '组合已生成，保存失败')))
       }
     } catch (e: unknown) {
+      if (axios.isAxiosError(e)) setFailedReport(e.response?.data?.meta?.liquidity)
       message.error(errorDetail(e, '生成组合失败'))
     } finally {
       setLoading(false)
@@ -163,7 +191,7 @@ export default function PerpetualPage() {
   return (
     <Space direction="vertical" style={{ width: '100%' }} size="middle">
       <Alert type="info" showIcon message="历史模拟说明"
-        description="当前候选池/经理资料存在幸存者偏差；重筛于下一交易收盘执行，默认未计费用及申赎延迟。历史曲线不代表当时可实现的业绩。" />
+        description="当前候选池/经理资料存在幸存者偏差；回放未核验历史申赎状态，重筛于下一交易收盘执行，默认未计费用及申赎延迟。历史曲线不代表当时可实现的业绩。" />
       <Card size="small">
         <Space wrap>
           <Button type="primary" icon={<ThunderboltOutlined />} loading={loading} disabled={selectedPreset === undefined} onClick={runPerpetual}>
@@ -192,11 +220,18 @@ export default function PerpetualPage() {
         </Space>
       </Card>
 
+      {failedReport && <>
+        <Alert type="warning" showIcon message="本次未能生成组合，已有结果保持不变。" />
+        <DealingReport data={failedReport} />
+      </>}
       {result && (
         <>
+          {result.meta?.liquidity
+            ? <DealingReport data={result.meta.liquidity} />
+            : <Alert type="info" showIcon message="这是旧版保存的组合。重新生成后可查看申赎核验明细。" />}
           {result.stats && result.meta && <Alert
             type="info" showIcon
-            message={`候选 ${result.stats.universe} → 过门 ${result.stats.passed_gate} → 打分 ${result.stats.scored} → 去重 -${result.stats.dedup_removed} → 对齐 ${result.stats.aligned_pool}（${result.stats.common_days} 交易日） · PC1 方差 ${(result.meta.pc1_var_ratio * 100).toFixed(1)}% · λ=${result.meta.lambda_div} μ=${result.meta.mu_style} wmax=${result.meta.wmax}`}
+            message={`候选 ${result.stats.universe} → 通过任期和净值检查 ${result.stats.passed_gate} → 打分 ${result.stats.scored} → 去重 -${result.stats.dedup_removed} → 对齐 ${result.stats.aligned_pool}（${result.stats.common_days} 交易日） · PC1 方差 ${(result.meta.pc1_var_ratio * 100).toFixed(1)}% · λ=${result.meta.lambda_div} μ=${result.meta.mu_style} wmax=${result.meta.wmax}`}
           />}
           <Card title={`永续组合持仓（${result.holdings.length} 只）`} size="small"
             extra={savedAt ? <span style={{ fontSize: 12, color: token.colorTextTertiary }}>保存于 {savedAt}</span> : undefined}>

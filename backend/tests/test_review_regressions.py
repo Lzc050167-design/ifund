@@ -36,6 +36,9 @@ class GenerationTests(unittest.TestCase):
             ] for fund in universe
         }
         with (
+            patch.object(perpetual_router.liquidity, 'snapshot', return_value=({
+                'rows': {f['code']: [f['name'], '开放申购', '开放赎回', '', ''] for f in universe},
+                'checked': 100}, False)),
             patch.object(perpetual_router.loader, 'load_universe', side_effect=lambda _: [dict(f) for f in universe]),
             patch.object(perpetual_router.loader, 'load_nav_with_basis',
                          side_effect=lambda code, as_of: (series[code], 'synthetic')),
